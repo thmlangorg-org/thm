@@ -1,0 +1,7 @@
+try do {
+    raise ValueError("bad value")
+} except ValueError as e do {
+    write("caught:", e)
+} finally do {
+    write("finally")
+}

@@ -1,0 +1,55 @@
+Thm Language
+============
+
+Thm is a dynamically typed, interpreted language that accepts both English and
+Bangla keywords. Syntax blocks use `do { ... }` or the Bangla equivalent
+`কর { ... }`. Python-style expressions, functions, classes, imports, exceptions,
+generators, decorators, async/await, and type annotations are planned language
+features. The implementation includes a lexer, statement/expression parser, visitor AST,
+runtime environments, functions, classes, collections, control flow,
+exceptions, type annotations, imports/loader scaffolding, and built-in calls.
+Runtime and syntax diagnostics are formatted for `.thm` sources. Unhandled
+exceptions show a traceback-style location and exception name/message without
+Nim implementation frames.
+
+English/Bangla keyword pairs
+----------------------------
+if/যদি, elif/নহলে, else/অন্যথায়, while/যখন, for/জন্য,
+func/ফাংশন, return/ফেরত, true/সত্য, false/মিথ্যা, none/শূন্য,
+class/শ্রেণি, import/প্রয়োগ, from/থেকে, as/যেমন, pass/প্রচলিত,
+try/চেষ্টা, except/ধরা, finally/অবশেষ, raise/উত্থাপন,
+do/কর/করো, and/এবং, or/অথবা, not/না, in/মধ্যে,
+is/হয়, is not/হয়না.
+
+Syntax
+------
+`x:int = "value"` provides a type annotation. Annotated assignments must
+match their declared type at runtime.
+
+`func add(a:int, b:int):int do { return a+b }`
+
+Use Bangla names and keywords freely: `ফাংশন যোগ(ক:int, খ:int):int কর { ফেরত ক+খ }`.
+Bangla and English identifiers are kept distinct and may not be mixed in one
+identifier.
+
+Strings use single or double quotes. Triple-quoted strings are multiline.
+Format strings use `"নাম হলো ${name}"` or a backtick-delimited string.
+Comments start with `#`; comments from `"""` onward are also supported as
+multiline documentation text in the lexer.
+
+Data types include integers, floats, strings, booleans, none, lists, dictionaries,
+tuples, and sets. Dict entries may use quoted or unquoted keys and are accessed
+with brackets or dot notation. Type annotations, generic functions, classes,
+decorators, async functions, imports, and exception handling are language goals
+and are being implemented by the parser, interpreter, and module loader.
+
+Project layout
+--------------
+* `src/parser/` - token, lexer, AST, and parser implementation
+* `src/interpreter/` - expression evaluation
+* `src/errors/` - structured syntax and traceback errors
+* `src/loader/` - planned module loading
+* `src/modules/` - planned built-in modules
+* `src/environment/` - planned runtime environments
+* `docs/` - language documentation
+* `examples/` - runnable examples
