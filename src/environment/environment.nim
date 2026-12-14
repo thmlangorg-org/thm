@@ -1,30 +1,80 @@
+#
+# Lexical scopes for Thm.
+#
+# A scope is a GC-managed chain of environments: every function call, class
+# body, module and block that introduces its own namespace gets a fresh
+# Environment whose `parent` points at the enclosing one. Because the chain is
+# made of `ref` objects, a closure that captures an environment keeps it alive
+# for as long as the function value exists - no raw pointers, no manual
+# lifetime management.
+#
+# Lookup/assignment walk the chain towards the module (root) environment.
+# `setLocal` only touches the current namespace and is used for parameters and
+# loop variables (lexical shadowing).
+#
+
 import std/tables
-from ../parser/ast import Value
+from ../parser/value import Value, share
 
 type
-    Environment* = object
-        values*: Table[string, Value]
-        parent*: ptr Environment
+    Environment* = ref object of RootObj
+        values*: OrderedTable[string, Value]
+        parent*: Environment
+        ## root (module) scope, kept explicit for `global`
+        isRoot*: bool
 
-proc newEnvironment*(parent: ptr Environment = nil): Environment =
-    Environment(values: initTable[string, Value](), parent: parent)
+proc newEnvironment*(parent: Environment): Environment =
+    Environment(values: initOrderedTable[string, Value](), parent: parent,
+                isRoot: parent == nil)
 
-proc define*(environment: var Environment, name: string, value: Value) =
-    environment.values[name] = value
+proc newEnvironment*(): Environment =
+    Environment(values: initOrderedTable[string, Value](), parent: nil,
+                isRoot: true)
 
-proc lookup*(environment: Environment, name: string): tuple[found: bool, value: Value] =
-    var current = addr environment
-    while not current.isNil:
-        if name in current[].values:
-            return (true, current[].values[name])
-        current = current[].parent
+proc root*(environment: Environment): Environment =
+    var current: Environment = environment
+    while current.parent != nil:
+        current = current.parent
+    current
+
+proc define*(environment: Environment, name: string, value: Value) =
+    ## Binds `name` in this scope, replacing a previous binding.
+    environment.values[name] = share(value)
+
+proc setLocal*(environment: Environment, name: string, value: Value) =
+    environment.define(name, value)
+
+proc lookup*(environment: Environment, name: string): tuple[found: bool,
+        value: Value] =
+    var current: Environment = environment
+    while current != nil:
+        if name in current.values:
+            return (true, share(current.values[name]))
+        current = current.parent
     (false, default(Value))
 
-proc assign*(environment: var Environment, name: string, value: Value): bool =
-    var current = addr environment
-    while not current.isNil:
-        if name in current[].values:
-            current[].values[name] = value
+proc `[]`*(environment: Environment, name: string): Value =
+    ## Compatibility lookup used by embedders and tests.
+    let found = environment.lookup(name)
+    if not found.found:
+        raise newException(KeyError, "name '" & name & "' is not defined")
+    found.value
+
+proc contains*(environment: Environment, name: string): bool =
+    environment.lookup(name).found
+
+proc assign*(environment: Environment, name: string, value: Value): bool =
+    ## Assigns to an existing binding in the nearest enclosing scope.
+    var current: Environment = environment
+    while current != nil:
+        if name in current.values:
+            current.values[name] = share(value)
             return true
-        current = current[].parent
+        current = current.parent
     false
+
+proc assignGlobal*(environment: Environment, name: string, value: Value) =
+    environment.root().define(name, value)
+
+proc parentOf*(environment: Environment): Environment =
+    environment.parent

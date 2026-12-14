@@ -38,6 +38,6 @@ suite "Lexer":
     test "tokenizes format strings and based integers":
         var lexer = newLexer("\"নাম ${name}\" 0xff 0b101", "test.thm")
         let tokens = lexer.tokenize()
-        check tokens[0].kind == TokenKind.Fstring
+        check tokens[0].kind == TokenKind.String
         check tokens[1].kind == TokenKind.Integer
         check tokens[2].kind == TokenKind.Integer

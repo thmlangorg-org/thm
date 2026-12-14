@@ -1,19 +1,79 @@
-from token import TokenKind, Token
+#
+# Lexer for the Thm language.
+#
+# Design notes (see docs/syntax.md):
+#   * Whitespace is spaces and tabs; '\r' is ignored so CRLF and LF behave
+#     identically. A newline token is emitted for every '\n'.
+#   * Lines are 1-based, columns are 1-based. Because '\r' is skipped and the
+#     source is treated as bytes, a column counts source characters, and all
+#     characters of a multi-byte identifier advance the column by one.
+#   * Identifiers are ASCII letters/digits/underscore, or a run of non-ASCII
+#     (Bangla) characters plus digits/underscore. A single identifier may not
+#     mix ASCII letters and non-ASCII characters.
+#   * Strings with single or double quotes, and triple-quoted multiline
+#     strings, support ${expression} interpolation. A backtick string is raw:
+#     no escapes and no interpolation.
+#   * Operators use longest-match.
+#
 
-import strutils
-import tables
+import std/strutils
+import std/tables
 
-from ../errors/error import NoStackError, ErrorType
+from ../errors/error import NoStackError, newSyntaxError, sourceLineAt
+from token import Token, TokenKind
 
+const operatorNames = [
+    # longest first: augmented assignment, then compound, then single
+    "**=", "//=", "<<=", ">>=",
+    "->", "**", "//", "<<", ">>", ">=", "<=", "==", "!=",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+    "=", "+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "~"
+]
 
-var escapeChars = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\',
-                   '\'': '\'', '"': '"'}.toTable
+proc operatorKind(op: string): TokenKind =
+    case op
+    of "+": Add
+    of "-": Sub
+    of "*": Mul
+    of "/": Div
+    of "%": Mod
+    of "**": Power
+    of "//": FloorDiv
+    of "==": EqEq
+    of "!=": Neq
+    of "<": Lt
+    of "<=": LtEq
+    of ">": Gt
+    of ">=": GtEq
+    of "=": Assign
+    of "+=": AddAssign
+    of "-=": SubAssign
+    of "*=": MulAssign
+    of "/=": DivAssign
+    of "%=": ModAssign
+    of "**=": PowerAssign
+    of "//=": FloorDivAssign
+    of "<<=": ShiftLeftAssign
+    of ">>=": ShiftRightAssign
+    of "&=": AndAssign
+    of "|=": OrAssign
+    of "^=": XorAssign
+    of "<<": ShiftLeft
+    of ">>": ShiftRight
+    of "&": BitwiseAnd
+    of "|": BitwiseOr
+    of "^": BitwiseXor
+    of "~": BitwiseNot
+    of "->": Arrow
+    else: Identifier
 
-var banglaKeywords = {
+let escapeChars = {'n': '\n', 't': '\t', 'r': '\r', '0': '\0', '\\': '\\',
+                   '\'': '\'', '"': '"', '$': '$', '`': '`'}.toTable
+
+let banglaKeywords = {
     "যদি": TokenKind.If,
     "নহলে": TokenKind.ElIf,
     "অন্যথায়": TokenKind.Else,
-    "অন্যথা": TokenKind.Else,
     "যখন": TokenKind.While,
     "যতক্ষণ": TokenKind.While,
     "জন্য": TokenKind.For,
@@ -58,10 +118,11 @@ var banglaKeywords = {
     "ল্যাম্বডা": TokenKind.Lambda,
     "ধরন": TokenKind.Typedef,
     "টাইপ": TokenKind.Typedef,
-    "স্থির": TokenKind.Static
+    "স্থির": TokenKind.Static,
+    "বৈশ্বিক": TokenKind.Global
 }.toTable
 
-var englishKeywords = {
+let englishKeywords = {
     "if": TokenKind.If,
     "elif": TokenKind.ElIf,
     "else": TokenKind.Else,
@@ -70,6 +131,7 @@ var englishKeywords = {
     "break": TokenKind.Break,
     "continue": TokenKind.Continue,
     "func": TokenKind.Function,
+    "fun": TokenKind.Function,
     "async": TokenKind.Async,
     "await": TokenKind.Await,
     "lambda": TokenKind.Lambda,
@@ -95,62 +157,38 @@ var englishKeywords = {
     "or": TokenKind.Or,
     "not": TokenKind.Not,
     "in": TokenKind.In,
-    "is": TokenKind.Is
+    "is": TokenKind.Is,
+    "global": TokenKind.Global
 }.toTable
-
-const operatorNames = [
-    "**=", "//=", "<<=", ">>=", ">=", "<=", "==", "!=", "+=", "-=", "*=", "/=", "%=",
-    "&=", "|=", "^=", "<<", ">>", "**", "//", "=", "+", "-", "*", "/", "%", "<", ">",
-    "&", "|", "^", "~"
-]
-
-proc operatorKind(op: string): TokenKind =
-    case op
-    of "+": Add
-    of "-": Sub
-    of "*": Mul
-    of "/": Div
-    of "%": Mod
-    of "**": Power
-    of "//": FloorDiv
-    of "==": EqEq
-    of "!=": Neq
-    of "<": Lt
-    of "<=": LtEq
-    of ">": Gt
-    of ">=": GtEq
-    of "=": Assign
-    of "+=": AddAssign
-    of "-=": SubAssign
-    of "*=": MulAssign
-    of "/=": DivAssign
-    of "%=": ModAssign
-    of "**=": PowerAssign
-    of "//=": FloorDivAssign
-    of "<<=": ShiftLeftAssign
-    of ">>=": ShiftRightAssign
-    of "&=": AndAssign
-    of "|=": OrAssign
-    of "^=": XorAssign
-    of "<<": ShiftLeft
-    of ">>": ShiftRight
-    of "&": BitwiseAnd
-    of "|": BitwiseOr
-    of "^": BitwiseXor
-    of "~": BitwiseNot
-    else: Identifier
 
 type
     Lexer* = object
         source*: string
         file*: string
-        line*: int
-        column*: int
-        pos*: int
-        tokens*: seq[Token]
+        line: int
+        column: int
+        pos: int
+        tokens: seq[Token]
+        sourceLines: seq[string]
 
 proc newLexer*(source, file: string): Lexer =
-    Lexer(source: source, file: file, line: 1, column: 1, pos: 0, tokens: @[])
+    var lines: seq[string] = @[]
+    var current = ""
+    for c in source:
+        if c == '\n':
+            lines.add(current)
+            current = ""
+        elif c != '\r':
+            current.add(c)
+    lines.add(current)
+    Lexer(source: source.replace("\r", ""), file: file, line: 1, column: 1,
+          pos: 0, tokens: @[], sourceLines: lines)
+
+proc sourceLine(self: Lexer, line: int): string =
+    if line - 1 >= 0 and line - 1 < self.sourceLines.len:
+        self.sourceLines[line - 1]
+    else:
+        ""
 
 proc isNotEnd(self: Lexer): bool =
     self.pos < self.source.len
@@ -163,131 +201,175 @@ proc peek(self: Lexer, offset = 0): char =
         '\0'
 
 proc advance(self: var Lexer) =
+    ## Moves one character forward. A newline advances the line counter and
+    ## resets the column (callers that consume '\n' rely on this).
     if self.isNotEnd:
+        if self.source[self.pos] == '\n':
+            inc self.line
+            self.column = 1
+        else:
+            inc self.column
         inc self.pos
-        inc self.column
 
 proc getByIndex(self: Lexer, start: int): string =
     if start < self.source.len:
         self.source[start ..< self.pos]
+    elif start <= self.source.len:
+        ""
     else:
         ""
 
-proc raiseError(self: Lexer, msg, source: string) =
-    raise NoStackError(
-        file: self.file,
-        line: self.line,
-        column: self.column,
-        typeis: ErrorType.syntaxError,
-        source: source,
-        message: msg
-    )
+proc raiseError(self: var Lexer, msg: string, startLine, startCol: int) =
+    raise newSyntaxError(self.file, msg, startLine, startCol,
+                         self.sourceLine(startLine))
 
 proc push(self: var Lexer, kind: TokenKind, value: string,
-          startLine = 0, startCol = 0) =
-    var token: Token
-    case kind
-    of TokenKind.Fstring:
-        token = Token(kind: kind, fstringValue: @[Token(kind: TokenKind.String, value: value)])
-    else:
-        token = Token(kind: kind, value: value)
-    token.line = if startLine == 0: self.line else: startLine
-    token.column = if startCol == 0: self.column else: startCol
-    token.endLine = self.line
-    token.endCol = self.column
-    self.tokens.add(token)
+          startLine, startCol: int) =
+    self.tokens.add(Token(kind: kind, value: value, line: startLine,
+                          column: startCol, endLine: self.line,
+                          endCol: self.column))
 
 proc skipSpace(self: var Lexer) =
-    while self.isNotEnd and self.peek() in {' ', '\t', '\r'}:
+    while self.isNotEnd and self.peek() in {' ', '\t'}:
         self.advance()
 
 proc skipComment(self: var Lexer) =
     while self.isNotEnd and self.peek() != '\n':
         self.advance()
 
-proc skipNewline(self: var Lexer) =
-    if self.peek() == '\n':
-        self.advance()
-        inc self.line
-        self.column = 1
+proc isIdentChar(c: char): bool =
+    c.isAlphaAscii or c.isDigit or c == '_'
 
-proc readNumber(self: var Lexer) =
-    let start = self.pos
+proc digitForBase(c: char, base: int): bool =
+    case base
+    of 2: c in {'0', '1'}
+    of 8: c in {'0'..'7'}
+    of 16: c.isDigit or c in {'a'..'f', 'A'..'F'}
+    else: c.isDigit
+
+proc readNumberToken(self: var Lexer, leadingDot = false) =
     let startLine = self.line
     let startCol = self.column
-    var isFloat = false
+    var isFloat = leadingDot
 
-    if self.peek() == '0' and self.peek(1) in {'x', 'X', 'b', 'B', 'o', 'O'}:
-        let basePrefix = self.peek(1)
+    if not leadingDot and self.peek() == '0' and
+       self.peek(1) in {'x', 'X', 'b', 'B', 'o', 'O'}:
+        let prefix = self.peek(1)
+        let base =
+            if prefix in {'x', 'X'}: 16
+            elif prefix in {'b', 'B'}: 2
+            else: 8
         self.advance()
         self.advance()
-        var digitCount = 0
+        var digits = ""
+        var lastWasUnderscore = false
+        var sawUnderscore = false
         while self.isNotEnd:
             let c = self.peek()
-            let validDigit =
-                if basePrefix in {'x', 'X'}:
-                    c.isDigit or c in {'a'..'f', 'A'..'F'}
-                elif basePrefix in {'b', 'B'}:
-                    c in {'0', '1'}
-                else:
-                    c in {'0'..'7'}
-            if validDigit:
+            if digitForBase(c, base):
+                digits.add(c)
+                lastWasUnderscore = false
                 self.advance()
-                inc digitCount
             elif c == '_':
+                if digits.len == 0 or lastWasUnderscore:
+                    self.raiseError("Invalid underscore in based integer literal",
+                                    startLine, startCol)
+                sawUnderscore = true
+                lastWasUnderscore = true
                 self.advance()
+            elif c.isAlphaNumeric or c == '_':
+                self.raiseError("Invalid digit '" & $c & "' in base " & $base &
+                                " integer literal", startLine, startCol)
             else:
                 break
-        if digitCount == 0:
-            self.raiseError("Invalid based integer literal", self.getByIndex(start))
-        let value = self.getByIndex(start).replace("_", "")
+        if digits.len == 0:
+            self.raiseError("Invalid based integer literal", startLine, startCol)
+        if lastWasUnderscore:
+            self.raiseError("Invalid trailing underscore in integer literal",
+                            startLine, startCol)
+        discard sawUnderscore
+        let value = (if base == 16: "0x" elif base == 2: "0b" else: "0o") & digits
         self.push(TokenKind.Integer, value, startLine, startCol)
         return
 
-    while self.isNotEnd and (self.peek().isDigit or self.peek() == '_'):
+    var digits = if leadingDot: "0" else: ""
+    var lastWasUnderscore = false
+    while not leadingDot and self.isNotEnd and
+          (self.peek().isDigit or self.peek() == '_'):
         if self.peek() == '_':
+            if digits.len == 0:
+                self.raiseError("Numeric literal cannot start with an underscore",
+                                startLine, startCol)
+            if lastWasUnderscore:
+                self.raiseError("Consecutive underscores are not allowed in a numeric literal",
+                                startLine, startCol)
+            lastWasUnderscore = true
             self.advance()
         else:
+            digits.add(self.peek())
+            lastWasUnderscore = false
             self.advance()
+    if lastWasUnderscore:
+        self.raiseError("Numeric literal cannot end with an underscore",
+                        startLine, startCol)
 
-    if self.peek() == '.':
-        isFloat = true
-        self.advance()
-        if not self.peek().isDigit:
-            self.raiseError("Number cannot end with a decimal point",
-                            self.getByIndex(start))
+    if leadingDot:
+        digits.add('.')
         while self.isNotEnd and self.peek().isDigit:
+            digits.add(self.peek())
             self.advance()
+    elif self.peek() == '.' and self.peek(1).isDigit:
+        isFloat = true
+        digits.add('.')
+        self.advance()
+        while self.isNotEnd and (self.peek().isDigit or self.peek() == '_'):
+            if self.peek() == '_':
+                if lastWasUnderscore:
+                    self.raiseError("Consecutive underscores are not allowed in a numeric literal",
+                                    startLine, startCol)
+                lastWasUnderscore = true
+                self.advance()
+            else:
+                digits.add(self.peek())
+                lastWasUnderscore = false
+                self.advance()
+        if lastWasUnderscore:
+            self.raiseError("Numeric literal cannot end with an underscore",
+                            startLine, startCol)
+    elif self.peek() == '.' and self.peek(1) in {'e', 'E'}:
+        self.raiseError("Invalid floating point literal", startLine, startCol)
 
     if self.peek() in {'e', 'E'}:
         isFloat = true
+        digits.add('e')
         self.advance()
         if self.peek() in {'+', '-'}:
+            digits.add(self.peek())
             self.advance()
         if not self.peek().isDigit:
-            self.raiseError("Invalid exponent format", self.getByIndex(start))
+            self.raiseError("Malformed exponent: expected digits after '" & digits & "'",
+                            startLine, startCol)
         while self.isNotEnd and self.peek().isDigit:
+            digits.add(self.peek())
             self.advance()
 
-    if self.peek().isAlphaAscii or self.peek() == '_':
-        self.raiseError("Invalid character in number", self.getByIndex(start))
+    if self.peek().isAlphaNumeric or self.peek() == '_':
+        self.raiseError("Invalid character in numeric literal", startLine, startCol)
 
-    let value = self.getByIndex(start).replace("_", "")
     if isFloat:
-        self.push(TokenKind.Float, value, startLine, startCol)
+        self.push(TokenKind.Float, digits, startLine, startCol)
     else:
-        self.push(TokenKind.Integer, value, startLine, startCol)
+        self.push(TokenKind.Integer, digits, startLine, startCol)
 
-proc isMultilineString(self: Lexer): bool =
-    (self.peek() == '"' and self.peek(1) == '"' and self.peek(2) == '"') or
-    (self.peek() == '\'' and self.peek(1) == '\'' and self.peek(2) == '\'')
+proc isMultilineQuote(self: Lexer, quote: char): bool =
+    self.peek() == quote and self.peek(1) == quote and self.peek(2) == quote
 
 proc readString(self: var Lexer) =
     let start = self.pos
     let startLine = self.line
     let startCol = self.column
     let quote = self.peek()
-    let multiline = self.isMultilineString()
+    let multiline = self.isMultilineQuote(quote)
 
     self.advance()
     if multiline:
@@ -298,7 +380,8 @@ proc readString(self: var Lexer) =
     var closed = false
     while self.isNotEnd:
         if multiline:
-            if self.peek() == quote and self.peek(1) == quote and self.peek(2) == quote:
+            if self.peek() == quote and self.peek(1) == quote and self.peek(
+                    2) == quote:
                 self.advance()
                 self.advance()
                 self.advance()
@@ -310,6 +393,8 @@ proc readString(self: var Lexer) =
             break
 
         if self.peek() == '\\':
+            let escapeLine = self.line
+            let escapeCol = self.column
             self.advance()
             if not self.isNotEnd:
                 break
@@ -317,32 +402,47 @@ proc readString(self: var Lexer) =
             self.advance()
             if escaped in escapeChars:
                 text.add(escapeChars[escaped])
+            elif escaped == 'u':
+                var hex = ""
+                for ignored in 0 ..< 4:
+                    if self.peek().isAlphaNumeric and self.peek() in {'0'..'9', 'a'..'f', 'A'..'F'}:
+                        hex.add(self.peek())
+                        self.advance()
+                    else:
+                        self.raiseError("Invalid unicode escape: expected four hex digits",
+                                        escapeLine, escapeCol)
+                text.add(char(parseHexInt(hex)))
+            elif escaped == 'x':
+                var hex = ""
+                for ignored in 0 ..< 2:
+                    if self.peek().isAlphaNumeric and self.peek() in {'0'..'9', 'a'..'f', 'A'..'F'}:
+                        hex.add(self.peek())
+                        self.advance()
+                    else:
+                        self.raiseError("Invalid hex escape: expected two hex digits",
+                                        escapeLine, escapeCol)
+                text.add(char(parseHexInt(hex)))
             else:
-                self.raiseError("Invalid escape sequence", self.getByIndex(start))
+                self.raiseError("Invalid escape sequence '\\" & $escaped & "'",
+                                escapeLine, escapeCol)
         elif self.peek() == '\n':
             if not multiline:
-                self.raiseError("Unterminated string literal", self.getByIndex(start))
+                self.raiseError("Unterminated string literal: newline in string",
+                                startLine, startCol)
             text.add('\n')
             self.advance()
-            inc self.line
-            self.column = 1
         else:
             text.add(self.peek())
             self.advance()
 
     if not closed:
-        self.raiseError("Unterminated string literal", self.getByIndex(start))
-    if "${" in text:
-        self.push(TokenKind.Fstring, text, startLine, startCol)
-    else:
-        self.push(TokenKind.String, text, startLine, startCol)
+        self.raiseError("Unterminated string literal", startLine, startCol)
+    self.push(TokenKind.String, text, startLine, startCol)
 
-proc readFstring(self: var Lexer) =
-    let start = self.pos
+proc readRawString(self: var Lexer) =
     let startLine = self.line
     let startCol = self.column
-    self.advance()
-
+    self.advance() # opening backtick
     var text = ""
     var closed = false
     while self.isNotEnd:
@@ -350,140 +450,139 @@ proc readFstring(self: var Lexer) =
             self.advance()
             closed = true
             break
-        if self.peek() == '\\':
-            self.advance()
-            if not self.isNotEnd:
-                break
-            let escaped = self.peek()
-            self.advance()
-            if escaped in escapeChars:
-                text.add(escapeChars[escaped])
-            else:
-                self.raiseError("Invalid escape sequence", self.getByIndex(start))
-        elif self.peek() == '\n':
+        if self.peek() == '\n':
             text.add('\n')
             self.advance()
-            inc self.line
-            self.column = 1
         else:
             text.add(self.peek())
             self.advance()
-
     if not closed:
-        self.raiseError("Unterminated f-string literal", self.getByIndex(start))
-    self.push(TokenKind.Fstring, text, startLine, startCol)
+        self.raiseError("Unterminated raw string literal", startLine, startCol)
+    self.push(TokenKind.String, text, startLine, startCol)
 
 proc readIdentifier(self: var Lexer) =
     let start = self.pos
     let startLine = self.line
     let startCol = self.column
-    while self.isNotEnd and
-          (self.peek().isAlphaAscii or self.peek().isDigit or
-           self.peek() == '_'):
+    while self.isNotEnd and isIdentChar(self.peek()):
         self.advance()
     if self.isNotEnd and ord(self.peek()) >= 128:
-        self.raiseError("Cannot mix Bangla and English characters in identifiers",
-                        self.getByIndex(start))
+        self.raiseError("Cannot mix Bangla and English characters in one identifier",
+                        startLine, startCol)
     let value = self.getByIndex(start)
     if value in englishKeywords:
         self.push(englishKeywords[value], value, startLine, startCol)
     else:
         self.push(TokenKind.Identifier, value, startLine, startCol)
 
+proc isBanglaChar(c: char): bool =
+    ord(c) >= 128
+
 proc readBanglaIdentifier(self: var Lexer) =
     let start = self.pos
     let startLine = self.line
     let startCol = self.column
-
     while self.isNotEnd:
         let c = self.peek()
-        if ord(c) >= 128:
-            self.advance()
-        elif c.isDigit or c == '_':
+        if isBanglaChar(c) or c.isDigit or c == '_':
             self.advance()
         elif c.isAlphaAscii:
-            self.raiseError("Cannot mix Bangla and English characters in identifiers",
-                            self.getByIndex(start))
+            self.raiseError("Cannot mix Bangla and English characters in one identifier",
+                            startLine, startCol)
         else:
             break
-
     let value = self.getByIndex(start)
     if value in banglaKeywords:
         self.push(banglaKeywords[value], value, startLine, startCol)
     else:
         self.push(TokenKind.Identifier, value, startLine, startCol)
 
+proc isBoundaryStar(self: Lexer, starLength: int): bool =
+    ## `*` / `**` directly before a name, after '(' or ',', is a starred
+    ## parameter/argument marker rather than multiplication/power:
+    ##   func f(*args, **kw) / f(*items) / a, *rest = ...
+    ## Called before the operator characters are consumed.
+    let next = self.peek(starLength)
+    if not (next.isAlphaAscii or next == '_' or ord(next) >= 128):
+        return false
+    var index = self.pos - 1
+    while index >= 0 and self.source[index] in {' ', '\t'}:
+        dec index
+    if index < 0:
+        return true
+    self.source[index] in {'(', ',', '[', '{'}
+
 proc readOperator(self: var Lexer) =
     let startLine = self.line
     let startCol = self.column
     for op in operatorNames:
-        if self.source[self.pos ..< min(self.source.len, self.pos + op.len)] == op:
+        if self.pos + op.len <= self.source.len and
+           self.source[self.pos ..< self.pos + op.len] == op:
+            var kind = operatorKind(op)
+            if kind in {TokenKind.Mul, TokenKind.Power} and self.isBoundaryStar(op.len):
+                kind = if kind == TokenKind.Mul: TokenKind.Star else: TokenKind.StarStar
             for ignored in 0 ..< op.len:
                 self.advance()
-            self.push(operatorKind(op), op, startLine, startCol)
+            self.push(kind, op, startLine, startCol)
             return
-    self.raiseError("Unrecognized character", $self.peek())
+    let bad = self.peek()
+    if bad == '!':
+        self.raiseError("Unexpected character '!': use 'not' for logical negation",
+                        startLine, startCol)
+    self.raiseError("Unexpected character '" & $bad & "'", startLine, startCol)
 
 proc tokenize*(self: var Lexer): seq[Token] =
+    ## Tokenizes the whole source and always emits exactly one trailing Eof.
     self.tokens = @[]
+    self.line = 1
+    self.column = 1
+    self.pos = 0
     while self.isNotEnd:
         let c = self.peek()
-        if c in {' ', '\t', '\r'}:
+        if c in {' ', '\t'}:
             self.skipSpace()
         elif c == '\n':
-            self.push(TokenKind.Newline, "\n")
-            self.skipNewline()
+            let line = self.line
+            let column = self.column
+            self.advance()
+            self.push(TokenKind.Newline, "\n", line, column)
         elif c == '#':
             self.skipComment()
         elif c.isDigit:
-            self.readNumber()
+            self.readNumberToken()
         elif c in {'"', '\''}:
             self.readString()
         elif c == '`':
-            self.readFstring()
+            self.readRawString()
         elif c.isAlphaAscii or c == '_':
             self.readIdentifier()
         elif ord(c) >= 128:
             self.readBanglaIdentifier()
         else:
+            let startLine = self.line
+            let startCol = self.column
+            self.advance()
             case c
-            of '(':
-                self.advance()
-                self.push(TokenKind.LParen, "(", self.line, self.column - 1)
-            of ')':
-                self.advance()
-                self.push(TokenKind.RParen, ")", self.line, self.column - 1)
-            of '{':
-                self.advance()
-                self.push(TokenKind.LBrace, "{", self.line, self.column - 1)
-            of '}':
-                self.advance()
-                self.push(TokenKind.RBrace, "}", self.line, self.column - 1)
-            of '[':
-                self.advance()
-                self.push(TokenKind.LBracket, "[", self.line, self.column - 1)
-            of ']':
-                self.advance()
-                self.push(TokenKind.RBracket, "]", self.line, self.column - 1)
-            of ',':
-                self.advance()
-                self.push(TokenKind.Comma, ",", self.line, self.column - 1)
+            of '(': self.push(TokenKind.LParen, "(", startLine, startCol)
+            of ')': self.push(TokenKind.RParen, ")", startLine, startCol)
+            of '{': self.push(TokenKind.LBrace, "{", startLine, startCol)
+            of '}': self.push(TokenKind.RBrace, "}", startLine, startCol)
+            of '[': self.push(TokenKind.LBracket, "[", startLine, startCol)
+            of ']': self.push(TokenKind.RBracket, "]", startLine, startCol)
+            of ',': self.push(TokenKind.Comma, ",", startLine, startCol)
+            of ':': self.push(TokenKind.Colon, ":", startLine, startCol)
+            of ';': self.push(TokenKind.Semicolon, ";", startLine, startCol)
+            of '@': self.push(TokenKind.At, "@", startLine, startCol)
             of '.':
-                self.advance()
-                self.push(TokenKind.Dot, ".", self.line, self.column - 1)
-            of ':':
-                self.advance()
-                self.push(TokenKind.Colon, ":", self.line, self.column - 1)
-            of ';':
-                self.advance()
-                self.push(TokenKind.Semicolon, ";", self.line, self.column - 1)
-            of '@':
-                self.advance()
-                self.push(TokenKind.At, "@", self.line, self.column - 1)
+                if self.peek().isDigit:
+                    # a float that started with '.' e.g. `.5`
+                    self.readNumberToken(leadingDot = true)
+                else:
+                    self.push(TokenKind.Dot, ".", startLine, startCol)
             else:
+                self.pos.inc(-1)
+                self.column.dec
                 self.readOperator()
 
     self.push(TokenKind.Eof, "", self.line, self.column)
     result = self.tokens
-
-

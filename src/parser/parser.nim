@@ -1,59 +1,125 @@
-# The parser converts lexer tokens into a visitor-ready abstract syntax tree.
-from token import Token, TokenKind
+#
+# Parser for Thm.
+#
+# Precedence (lowest to highest), Python-like:
+#
+#   lambda                       lambda x: e
+#   conditional                  a if c else b
+#   or
+#   and
+#   not x
+#   comparison                   == != < <= > >= in, not in, is, is not
+#   bitwise or                   |
+#   bitwise xor                  ^
+#   bitwise and                  &
+#   shift                        << >>
+#   additive                     + -
+#   multiplicative               * / // %
+#   unary                        +x -x ~x
+#   power                        **   (right associative)
+#   primary/postfix              call, index, slice, attribute
+#
+# Statements are separated by newlines or ';'. Blocks are `do { ... }` (or the
+# Bangla `কর { ... }`), so statements never rely on indentation.
+#
+# `if` is an expression: `x = if c do { 1 } else do { 2 }`. In statement
+# position a trailing `=` is treated as a following statement even without a
+# newline (`tab.stop = 4`), so the two forms do not collide.
+#
+
+import std/strutils
+import std/tables
+
+from token import Token, TokenKind, isAssignmentKind
+from ./lexer import Lexer, newLexer, tokenize
 import ./ast
-import strutils
-from ../errors/error import NoStackError, ErrorType, StackBack, TraceBackError
+from ../errors/error import NoStackError, newSyntaxError, sourceLineAt, excerpt
 
 type
     Parser* = object
-        tokens*: seq[Token]
+        tokens: seq[Token]
         filePath*: string
-        pos*: int
-        traces*: seq[StackBack]
-        tok*: Token
+        pos: int
+        tok: Token
+        lines: seq[string]
 
-proc advance(self: var Parser)
+proc skipSeparators(self: var Parser)
 proc parseExpression(self: var Parser): Expr
 proc parseStatement(self: var Parser): Expr
 proc parseBlock(self: var Parser): seq[Expr]
-proc parsePostfix(self: var Parser): Expr
-proc peekKindAfterIdentifier(self: Parser): TokenKind
 proc parseOr(self: var Parser): Expr
-proc parseAnd(self: var Parser): Expr
-proc parseNot(self: var Parser): Expr
-proc parseComparison(self: var Parser): Expr
-proc parseAdditive(self: var Parser): Expr
-proc parseMultiplicative(self: var Parser): Expr
+proc parsePrimary(self: var Parser): Expr
 proc parseUnary(self: var Parser): Expr
-proc parseLambdaExpression(self: var Parser): Expr
-proc hasColonBeforeRBrace(self: Parser): bool
+proc parseTarget(self: var Parser): Expr
+proc parseSubscriptSuffix(self: var Parser, target: Expr): Expr
+proc parseSimpleStatement(self: var Parser): Expr
+proc parseTypeExpression(self: var Parser): string
+proc buildFString(self: var Parser, token: Token): Expr
+proc parseBraceLiteral(self: var Parser): Expr
 
 proc newParser*(tokens: seq[Token], filePath = ""): Parser =
-    result = Parser(tokens: tokens, filePath: filePath, pos: 0, traces: @[])
-    result.advance()
+    result = Parser(tokens: tokens, filePath: filePath, pos: 0, lines: @[])
+    if tokens.len > 0:
+        result.tok = tokens[0]
+        result.pos = 1
+
+proc newSourceParser*(source: string, filePath = ""): Parser =
+    ## Convenience: tokenizes `source` and returns a ready parser.
+    var lexer = newLexer(source, filePath)
+    let tokens = lexer.tokenize()
+    result = newParser(tokens, filePath)
+    var line = 1
+    while line <= tokens[^1].line:
+        result.lines.add(sourceLineAt(source, line))
+        inc line
+
+proc locationOf(self: Parser, token: Token): SourceLocation =
+    SourceLocation(file: self.filePath, line: token.line, column: token.column)
+
+proc tokenSource(self: Parser, token: Token): string =
+    if token.line >= 1 and token.line <= self.lines.len:
+        return excerpt(self.lines[token.line - 1], token.column)
+    token.value
+
+proc raiseError*(self: Parser, msg: string, token: Token) =
+    raise newSyntaxError(self.filePath, msg, token.line, token.column,
+                         self.tokenSource(token))
+
+proc raiseErrorWithCurrentToken(self: Parser, msg: string) =
+    self.raiseError(msg, self.tok)
 
 proc advance(self: var Parser) =
     if self.pos < self.tokens.len:
         self.tok = self.tokens[self.pos]
         inc self.pos
     else:
-        self.tok = Token(kind: TokenKind.Eof, value: "")
+        self.tok = Token(kind: TokenKind.Eof)
 
-proc raiseErrorWithCurrentToken(self: Parser, msg: string) =
-    raise NoStackError(
-        message: msg,
-        typeis: ErrorType.syntaxError,
-        file: self.filePath,
-        line: self.tok.line,
-        column: self.tok.column,
-        source: self.tok.value
-    )
-
-proc consume(self: var Parser, kind: TokenKind, msg: string) =
-    if self.tok.kind == kind:
-        self.advance()
+proc peekKind(self: Parser, offset = 0): TokenKind =
+    ## The kind of the token `offset` places after the current token
+    ## (offset 0 is the next token, not the current one).
+    let index = self.pos + offset
+    if index >= 0 and index < self.tokens.len:
+        self.tokens[index].kind
     else:
+        TokenKind.Eof
+
+proc currentKind*(self: Parser): TokenKind =
+    self.tok.kind
+
+proc atNewline(self: Parser): bool =
+    self.tok.kind == TokenKind.Newline
+
+proc nextToken(self: var Parser): Token =
+    ## Consumes and returns the current token.
+    result = self.tok
+    self.advance()
+
+proc expect(self: var Parser, kind: TokenKind, msg: string): Token {.discardable.} =
+    if self.tok.kind != kind:
         self.raiseErrorWithCurrentToken(msg)
+    result = self.tok
+    self.advance()
 
 proc match(self: var Parser, kind: TokenKind): bool =
     if self.tok.kind == kind:
@@ -62,104 +128,90 @@ proc match(self: var Parser, kind: TokenKind): bool =
     else:
         false
 
+proc isName(self: Parser, token: Token): bool =
+    token.kind == TokenKind.Identifier
+
+proc parseName(self: var Parser, msg = "Expected a name"): string =
+    if self.tok.kind != TokenKind.Identifier:
+        self.raiseErrorWithCurrentToken(msg)
+    result = self.tok.value
+    self.advance()
+
 proc skipSeparators(self: var Parser) =
     while self.tok.kind in {TokenKind.Newline, TokenKind.Semicolon}:
         self.advance()
 
-proc parseIdentifier(self: var Parser, msg = "Expected identifier"): string =
-    if self.tok.kind != TokenKind.Identifier:
-        self.raiseErrorWithCurrentToken(msg)
-    let name = self.tok.value
-    self.advance()
-    name
+proc atStatementEnd(self: Parser): bool =
+    self.tok.kind in {TokenKind.Newline, TokenKind.Semicolon, TokenKind.RBrace,
+                      TokenKind.Eof}
 
-proc parseTypeName(self: var Parser): string =
-    let name = self.parseIdentifier("Expected type name")
-    var typeNameResult = name
-    if self.tok.kind == TokenKind.LBracket:
-        self.advance()
-        var parts: seq[string] = @[]
-        if self.tok.kind != TokenKind.RBracket:
-            parts.add(self.parseTypeName())
-            while self.match(TokenKind.Comma):
-                parts.add(self.parseTypeName())
-        self.consume(TokenKind.RBracket, "Expected ']' in type")
-        typeNameResult &= "[" & parts.join(",") & "]"
-    typeNameResult
+proc atBlockEnd(self: Parser): bool =
+    self.tok.kind in {TokenKind.ElIf, TokenKind.Else, TokenKind.Except,
+                      TokenKind.Finally, TokenKind.Eof}
+
+# ---- blocks and statements --------------------------------------------------
 
 proc parseBlock(self: var Parser): seq[Expr] =
     discard self.match(TokenKind.Do)
-    self.consume(TokenKind.LBrace, "Expected '{' to start block")
+    discard self.expect(TokenKind.LBrace, "Expected '{' at the start of a block " &
+                "(blocks are written `do { ... }`)")
     skipSeparators(self)
-    var statements: seq[Expr] = @[]
+    result = @[]
     while self.tok.kind != TokenKind.RBrace and self.tok.kind != TokenKind.Eof:
-        statements.add(self.parseStatement())
+        let start = self.tok
+        let statement = self.parseStatement()
+        if statement.sourceLoc.line == 0:
+            statement.sourceLoc = self.locationOf(start)
+        result.add(statement)
         skipSeparators(self)
-    self.consume(TokenKind.RBrace, "Expected '}' to close block")
-    statements
+    self.expect(TokenKind.RBrace, "Expected '}' at the end of a block")
 
-proc parseParameter(self: var Parser): Parameter =
-    var parameter = Parameter(name: "", typeName: "", defaultValue: nil)
-    parameter.name = self.parseIdentifier("Expected parameter name")
-    if self.match(TokenKind.Colon):
-        parameter.typeName = self.parseTypeName()
-    if self.match(TokenKind.Assign):
-        parameter.defaultValue = self.parseExpression()
-    parameter
+proc parseInlineOrBlock(self: var Parser): seq[Expr] =
+    ## Loop bodies may be a block or a single inline statement.
+    if self.tok.kind in {TokenKind.LBrace, TokenKind.Do}:
+        self.parseBlock()
+    elif self.atNewline() or self.tok.kind == TokenKind.Eof:
+        @[]
+    else:
+        let statement = self.parseSimpleStatement()
+        @[statement]
 
-proc parseFunctionExpression(self: var Parser, isAsync = false,
-                             decorators: seq[Expr] = @[]): Expr =
-    let startToken = self.tok
-    self.consume(TokenKind.Function, "Expected 'func'")
-    var name = ""
-    if self.tok.kind == TokenKind.Identifier:
-        name = self.parseIdentifier()
-    var generics: seq[string] = @[]
-    if self.match(TokenKind.LBracket):
-        if self.tok.kind != TokenKind.RBracket:
-            generics.add(self.parseIdentifier("Expected generic parameter"))
-            while self.match(TokenKind.Comma):
-                generics.add(self.parseIdentifier("Expected generic parameter"))
-        self.consume(TokenKind.RBracket, "Expected ']' after generic parameters")
-    self.consume(TokenKind.LParen, "Expected '(' after function name")
+proc parseLambdaExpression(self: var Parser): Expr =
+    let start = self.tok
+    self.expect(TokenKind.Lambda, "Expected 'lambda'")
     var parameters: seq[Parameter] = @[]
-    if self.tok.kind != TokenKind.RParen:
-        parameters.add(self.parseParameter())
-        while self.match(TokenKind.Comma):
-            parameters.add(self.parseParameter())
-    self.consume(TokenKind.RParen, "Expected ')' after parameters")
-    var returnType = ""
-    if self.match(TokenKind.Colon):
-        returnType = self.parseTypeName()
-    let body = self.parseBlock()
-    let function = FunctionExpr(
-        name: name,
-        parameters: parameters,
-        returnType: returnType,
-        generics: generics,
-        body: body,
-        isAsync: isAsync,
-        decorators: decorators
-    )
-    function.sourceLoc = SourceLocation(line: startToken.line, column: startToken.column)
-    function
-
-proc parseClassExpression(self: var Parser): Expr =
-    self.consume(TokenKind.Class, "Expected 'class'")
-    let name = self.parseIdentifier("Expected class name")
-    var bases: seq[Expr] = @[]
-    if self.match(TokenKind.LParen):
-        if self.tok.kind != TokenKind.RParen:
-            bases.add(self.parsePostfix())
-            while self.match(TokenKind.Comma):
-                bases.add(self.parsePostfix())
-        self.consume(TokenKind.RParen, "Expected ')' after base classes")
-    let body = self.parseBlock()
-    ClassExpr(name: name, bases: bases, body: body)
+    var seenKeywordOnly = false
+    while self.tok.kind != TokenKind.Colon and self.tok.kind != TokenKind.Eof:
+        if self.tok.kind == TokenKind.Mul:
+            self.advance()
+            var parameter = Parameter(name: self.parseName("Expected parameter after '*'"),
+                                      isVarargs: true)
+            parameters.add(parameter)
+            seenKeywordOnly = true
+        elif self.tok.kind == TokenKind.StarStar:
+            self.advance()
+            parameters.add(Parameter(name: self.parseName("Expected parameter after '**'"),
+                                     isKwargs: true))
+        elif self.tok.kind == TokenKind.Star:
+            self.advance()
+            seenKeywordOnly = true
+        else:
+            var parameter = Parameter(name: self.parseName("Expected lambda parameter"))
+            if self.match(TokenKind.Colon):
+                parameter.typeName = self.parseTypeExpression()
+            if self.match(TokenKind.Assign):
+                parameter.defaultValue = self.parseExpression()
+            parameter.keywordOnly = seenKeywordOnly
+            parameters.add(parameter)
+        if not self.match(TokenKind.Comma):
+            break
+    self.expect(TokenKind.Colon, "Expected ':' after lambda parameters")
+    result = Expr(LambdaExpr(parameters: parameters, body: self.parseExpression()))
+    result.sourceLoc = self.locationOf(start)
 
 proc parseIfExpression(self: var Parser): Expr =
-    let startToken = self.tok
-    self.consume(TokenKind.If, "Expected 'if'")
+    let start = self.tok
+    self.expect(TokenKind.If, "Expected 'if'")
     let condition = self.parseExpression()
     let thenBranch = self.parseBlock()
     var elifBranches: seq[tuple[condition: Expr, body: seq[Expr]]] = @[]
@@ -171,359 +223,559 @@ proc parseIfExpression(self: var Parser): Expr =
         elifBranches.add((elifCondition, elifBody))
     if self.tok.kind == TokenKind.Else:
         self.advance()
-        elseBranch = self.parseBlock()
-    let ifResult = IfExpr(
-        condition: condition,
-        thenBranch: thenBranch,
-        elifBranches: elifBranches,
-        elseBranch: elseBranch
-    )
-    ifResult.sourceLoc = SourceLocation(line: startToken.line, column: startToken.column)
-    ifResult
+        elseBranch = self.parseInlineOrBlock()
+    result = Expr(IfExpr(condition: condition, thenBranch: thenBranch,
+                    elifBranches: elifBranches, elseBranch: elseBranch))
+    result.sourceLoc = self.locationOf(start)
 
 proc parseWhileExpression(self: var Parser): Expr =
-    self.consume(TokenKind.While, "Expected 'while'")
+    let start = self.tok
+    self.expect(TokenKind.While, "Expected 'while'")
     let condition = self.parseExpression()
-    let body = self.parseBlock()
-    WhileExpr(condition: condition, body: body)
+    let body = self.parseInlineOrBlock()
+    var elseBody: seq[Expr] = @[]
+    if self.tok.kind == TokenKind.Else:
+        self.advance()
+        elseBody = self.parseInlineOrBlock()
+    result = Expr(WhileExpr(condition: condition, body: body, elseBody: elseBody))
+    result.sourceLoc = self.locationOf(start)
 
-proc parseForExpression(self: var Parser): Expr =
-    self.consume(TokenKind.For, "Expected 'for'")
-    let target = self.parseIdentifier("Expected loop variable")
-    self.consume(TokenKind.In, "Expected 'in'")
-    let iterable = self.parseExpression()
-    let body = self.parseBlock()
-    ForExpr(target: target, iterable: iterable, body: body)
+proc parseTarget(self: var Parser): Expr =
+    ## An assignment/for target: `name`, `a.b`, `items[i]`, `data[1:3]`.
+    var target = self.parsePrimary()
+    while true:
+        if self.tok.kind == TokenKind.LBracket:
+            let bracket = self.tok
+            self.advance()
+            target = self.parseSubscriptSuffix(target)
+            target.sourceLoc = self.locationOf(bracket)
+        elif self.tok.kind == TokenKind.Dot:
+            self.advance()
+            let attribute = self.parseName("Expected attribute name")
+            let attributeExpr = AttributeExpr(objectExpr: target, attribute: attribute)
+            attributeExpr.sourceLoc = target.sourceLoc
+            target = attributeExpr
+        else:
+            break
+    if not (target of IdentifierExpr or target of AttributeExpr or target of IndexExpr or
+            target of SliceExpr):
+        self.raiseError("Invalid assignment target", self.tokens[max(0, self.pos - 2)])
+    target
+
+proc parseTupleTarget(self: var Parser, first: Expr, closeKind: TokenKind): Expr =
+    var elements: seq[Expr] = @[first]
+    var rest: Expr = nil
+    while self.match(TokenKind.Comma):
+        if self.tok.kind == closeKind:
+            break
+        if self.tok.kind == TokenKind.Star:
+            self.advance()
+            rest = self.parseTarget()
+        else:
+            elements.add(self.parseTarget())
+    if closeKind != TokenKind.Comma:
+        self.expect(closeKind, "Expected closing bracket in assignment target")
+    if rest == nil:
+        for element in elements:
+            if not (element of IdentifierExpr or element of AttributeExpr or
+                    element of IndexExpr):
+                self.raiseErrorWithCurrentToken("Invalid assignment target")
+    result = TargetExpr(elements: elements, rest: rest,
+                        kind: if closeKind == TokenKind.RBracket: LBracket else: Comma)
+
+proc parseForExpression(self: var Parser, isAsync = false): Expr =
+    let start = self.tok
+    self.expect(TokenKind.For, "Expected 'for'")
+    var targetExpr: Expr = nil
+    var target = ""
+    if self.tok.kind == TokenKind.LBracket:
+        self.advance()
+        targetExpr = self.parseTupleTarget(self.parseTarget(), TokenKind.RBracket)
+        self.expect(TokenKind.In, "Expected 'in' in for statement")
+    else:
+        let first = self.parseTarget()
+        if self.tok.kind == TokenKind.Comma:
+            var elements: seq[Expr] = @[first]
+            while self.match(TokenKind.Comma):
+                if self.tok.kind == TokenKind.In:
+                    break
+                elements.add(self.parseTarget())
+            self.expect(TokenKind.In, "Expected 'in' in for statement")
+            targetExpr = TargetExpr(elements: elements, kind: TokenKind.Comma)
+        else:
+            targetExpr = first
+            target = IdentifierExpr(first).name
+            self.expect(TokenKind.In, "Expected 'in' in for statement")
+    targetExpr.sourceLoc = self.locationOf(start)
+    let iterable = self.parseOr()
+    let body = self.parseInlineOrBlock()
+    var elseBody: seq[Expr] = @[]
+    if self.tok.kind == TokenKind.Else:
+        self.advance()
+        elseBody = self.parseInlineOrBlock()
+    result = Expr(ForExpr(target: target, targetExpr: targetExpr, iterable: iterable, body: body,
+                     elseBody: elseBody, isAsync: isAsync))
+    result.sourceLoc = self.locationOf(start)
 
 proc parseTryExpression(self: var Parser): Expr =
-    self.consume(TokenKind.Try, "Expected 'try'")
+    let start = self.tok
+    self.expect(TokenKind.Try, "Expected 'try'")
     let tryBody = self.parseBlock()
     var exceptClauses: seq[ExceptClause] = @[]
     while self.tok.kind == TokenKind.Except:
         self.advance()
         var exceptionName = ""
         if self.tok.kind == TokenKind.Identifier:
-            exceptionName = self.parseIdentifier()
+            exceptionName = self.tok.value
+            self.advance()
+            while self.match(TokenKind.Dot):
+                exceptionName &= "." & self.parseName("Expected exception class name")
         var alias = ""
         if self.match(TokenKind.As):
-            alias = self.parseIdentifier("Expected exception alias")
+            alias = self.parseName("Expected a name after 'as'")
         let body = self.parseBlock()
-        exceptClauses.add(ExceptClause(
-            exceptionName: exceptionName,
-            alias: alias,
-            body: body
-        ))
+        exceptClauses.add(ExceptClause(exceptionName: exceptionName, alias: alias, body: body))
+    var elseBody: seq[Expr] = @[]
+    if self.tok.kind == TokenKind.Else:
+        self.advance()
+        elseBody = self.parseBlock()
     var finallyBody: seq[Expr] = @[]
     if self.tok.kind == TokenKind.Finally:
         self.advance()
         finallyBody = self.parseBlock()
-    TryExpr(
-        tryBody: tryBody,
-        exceptClauses: exceptClauses,
-        finallyBody: finallyBody
-    )
+    if exceptClauses.len == 0 and finallyBody.len == 0:
+        self.raiseErrorWithCurrentToken("'try' needs at least one 'except' or 'finally' block")
+    result = Expr(TryExpr(tryBody: tryBody, exceptClauses: exceptClauses, elseBody: elseBody,
+                     finallyBody: finallyBody))
+    result.sourceLoc = self.locationOf(start)
 
-proc parseImportExpression(self: var Parser): Expr =
-    self.consume(TokenKind.Import, "Expected 'import'")
-    let first = self.parseIdentifier("Expected module name")
-    var moduleName = first
-    while self.match(TokenKind.Dot):
-        moduleName &= "." & self.parseIdentifier("Expected module name")
-    var names: seq[string] = @[]
-    var aliases: seq[string] = @[]
-    if self.match(TokenKind.As):
-        names.add(moduleName)
-        aliases.add(self.parseIdentifier("Expected import alias"))
-    ImportExpr(
-        moduleName: moduleName,
-        names: names,
-        aliases: aliases,
-        isFrom: false
-    )
+proc parseRaiseExpression(self: var Parser): Expr =
+    let start = self.tok
+    self.expect(TokenKind.Raise, "Expected 'raise'")
+    var exceptionName = ""
+    var argument: Expr = nil
+    if not self.atStatementEnd():
+        if self.tok.kind == TokenKind.Identifier:
+            exceptionName = self.tok.value
+            self.advance()
+            while self.match(TokenKind.Dot):
+                exceptionName &= "." & self.parseName("Expected exception class name")
+            if self.match(TokenKind.LParen):
+                if self.tok.kind != TokenKind.RParen:
+                    argument = self.parseExpression()
+                self.expect(TokenKind.RParen, "Expected ')' after exception message")
+        else:
+            self.raiseErrorWithCurrentToken("Expected an exception name after 'raise'")
+    result = Expr(RaiseExpr(exceptionName: exceptionName, argument: argument))
+    result.sourceLoc = self.locationOf(start)
 
-proc parseFromExpression(self: var Parser): Expr =
-    self.consume(TokenKind.From, "Expected 'from'")
-    let first = self.parseIdentifier("Expected source module")
-    var moduleName = first
-    while self.match(TokenKind.Dot):
-        moduleName &= "." & self.parseIdentifier("Expected module name")
-    self.consume(TokenKind.Import, "Expected 'import'")
+proc parseImportNames(self: var Parser): tuple[names, aliases: seq[string]] =
     var names: seq[string] = @[]
     var aliases: seq[string] = @[]
     if self.match(TokenKind.LParen):
-        if self.tok.kind != TokenKind.RParen:
-            names.add(self.parseIdentifier("Expected imported name"))
-            while self.match(TokenKind.Comma):
-                names.add(self.parseIdentifier("Expected imported name"))
-        self.consume(TokenKind.RParen, "Expected ')' after imported names")
-    else:
-        names.add(self.parseIdentifier("Expected imported name"))
-    if names.len == 1 and self.match(TokenKind.As):
-        aliases.add(self.parseIdentifier("Expected import alias"))
-    else:
-        for ignored in names:
-            aliases.add("")
-    ImportExpr(
-        moduleName: moduleName,
-        names: names,
-        aliases: aliases,
-        isFrom: true
-    )
-
-proc parseTypeDefExpression(self: var Parser): Expr =
-    self.consume(TokenKind.Typedef, "Expected 'typedef'")
-    let name = self.parseIdentifier("Expected type name")
-    self.consume(TokenKind.Assign, "Expected '=' in typedef")
-    var types: seq[string] = @[]
-    types.add(self.parseTypeName())
-    while self.match(TokenKind.BitwiseOr):
-        types.add(self.parseTypeName())
-    TypeDefExpr(name: name, unionTypes: types)
-
-proc parseRaiseExpression(self: var Parser): Expr =
-    self.consume(TokenKind.Raise, "Expected 'raise'")
-    var exceptionName = ""
-    var argument: Expr = nil
-    if self.tok.kind == TokenKind.Identifier:
-        exceptionName = self.parseIdentifier()
-        if self.match(TokenKind.LParen):
-            if self.tok.kind != TokenKind.RParen:
-                argument = self.parseExpression()
-            self.consume(TokenKind.RParen, "Expected ')' after exception argument")
-    RaiseExpr(exceptionName: exceptionName, argument: argument)
-
-proc parseStatement(self: var Parser): Expr =
-    skipSeparators(self)
-    var decorators: seq[Expr] = @[]
-    while self.tok.kind == TokenKind.At:
-        self.advance()
-        if self.tok.kind == TokenKind.Static:
-            decorators.add(IdentifierExpr(name: "staticfunc"))
-            self.advance()
-        else:
-            decorators.add(self.parsePostfix())
-    var isAsync = false
-    if self.tok.kind == TokenKind.Async:
-        isAsync = true
-        self.advance()
-    if self.tok.kind == TokenKind.Function:
-        return self.parseFunctionExpression(isAsync, decorators)
-    if decorators.len > 0:
-        self.raiseErrorWithCurrentToken("Decorator must precede a function or class")
-    case self.tok.kind
-    of TokenKind.If:
-        self.parseIfExpression()
-    of TokenKind.While:
-        self.parseWhileExpression()
-    of TokenKind.For:
-        self.parseForExpression()
-    of TokenKind.Try:
-        self.parseTryExpression()
-    of TokenKind.Function:
-        self.parseFunctionExpression(false)
-    of TokenKind.Class:
-        self.parseClassExpression()
-    of TokenKind.Import:
-        self.parseImportExpression()
-    of TokenKind.From:
-        self.parseFromExpression()
-    of TokenKind.Typedef:
-        self.parseTypeDefExpression()
-    of TokenKind.Return:
-        self.advance()
-        if self.tok.kind in {TokenKind.Newline, TokenKind.Semicolon, TokenKind.RBrace, TokenKind.Eof}:
-            ReturnExpr(value: nil)
-        else:
-            ReturnExpr(value: self.parseExpression())
-    of TokenKind.Break:
-        self.advance()
-        BreakExpr()
-    of TokenKind.Continue:
-        self.advance()
-        ContinueExpr()
-    of TokenKind.Pass:
-        self.advance()
-        PassExpr()
-    of TokenKind.Raise:
-        self.parseRaiseExpression()
-    else:
-        if self.tok.kind == TokenKind.Identifier:
-            let name = self.tok.value
-            if self.pos < self.tokens.len and self.tokens[self.pos].kind == TokenKind.Colon:
+        while self.tok.kind != TokenKind.RParen and self.tok.kind != TokenKind.Eof:
+            var name = "*"
+            if self.tok.kind == TokenKind.Mul:
                 self.advance()
-                self.consume(TokenKind.Colon, "Expected ':'")
-                let typeName = self.parseTypeName()
-                self.consume(TokenKind.Assign, "Expected '=' after type annotation")
-                let value = self.parseExpression()
-                return AssignmentExpr(name: name, value: value, typeName: typeName,
-                                      target: IdentifierExpr(name: name))
-        self.parseExpression()
-
-proc parseOr(self: var Parser): Expr =
-    var left = self.parseAnd()
-    while self.tok.kind == TokenKind.Or:
-        let opr = self.tok
-        self.advance()
-        left = BinaryExpr(left: left, right: self.parseAnd(), opr: opr)
-    left
-
-proc parseAnd(self: var Parser): Expr =
-    var left = self.parseNot()
-    while self.tok.kind == TokenKind.And:
-        let opr = self.tok
-        self.advance()
-        left = BinaryExpr(left: left, right: self.parseNot(), opr: opr)
-    left
-
-proc parseNot(self: var Parser): Expr =
-    if self.tok.kind == TokenKind.Not:
-        let opr = self.tok
-        self.advance()
-        return UnaryExpr(operand: self.parseNot(), opr: opr)
-    self.parseComparison()
-
-proc parseComparison(self: var Parser): Expr =
-    var left = self.parseAdditive()
-    while self.tok.kind in {
-        TokenKind.EqEq, TokenKind.Neq, TokenKind.Lt, TokenKind.LtEq,
-        TokenKind.Gt, TokenKind.GtEq, TokenKind.In, TokenKind.NotIn,
-        TokenKind.Is, TokenKind.IsNot
-    }:
-        var opr = self.tok
-        self.advance()
-        if opr.kind == TokenKind.Is and self.tok.kind == TokenKind.Not:
-            opr = Token(
-                kind: TokenKind.IsNot,
-                value: "is not",
-                line: opr.line,
-                column: opr.column,
-                endLine: opr.endLine,
-                endCol: opr.endCol
-            )
-            self.advance()
-        left = BinaryExpr(left: left, right: self.parseAdditive(), opr: opr)
-    left
-
-proc parseAdditive(self: var Parser): Expr =
-    var left = self.parseMultiplicative()
-    while self.tok.kind in {TokenKind.Add, TokenKind.Sub, TokenKind.BitwiseOr,
-                            TokenKind.BitwiseXor}:
-        let opr = self.tok
-        self.advance()
-        left = BinaryExpr(left: left, right: self.parseMultiplicative(), opr: opr)
-    left
-
-proc parseMultiplicative(self: var Parser): Expr =
-    var left = self.parseUnary()
-    while self.tok.kind in {TokenKind.Mul, TokenKind.Div, TokenKind.Mod,
-                            TokenKind.Power, TokenKind.FloorDiv, TokenKind.BitwiseAnd,
-                            TokenKind.ShiftLeft, TokenKind.ShiftRight}:
-        let opr = self.tok
-        self.advance()
-        left = BinaryExpr(left: left, right: self.parseUnary(), opr: opr)
-    left
-
-proc parseUnary(self: var Parser): Expr =
-    if self.tok.kind in {TokenKind.Add, TokenKind.Sub, TokenKind.BitwiseNot}:
-        let opr = self.tok
-        self.advance()
-        return UnaryExpr(operand: self.parseUnary(), opr: opr)
-    self.parsePostfix()
-
-proc parseLambdaExpression(self: var Parser): Expr =
-    self.consume(TokenKind.Lambda, "Expected 'lambda'")
-    var parameters: seq[Parameter] = @[]
-    if self.tok.kind notin {TokenKind.Colon, TokenKind.Newline, TokenKind.RParen,
-                            TokenKind.RBrace, TokenKind.Eof}:
-        while self.tok.kind == TokenKind.Identifier:
-            parameters.add(Parameter(name: self.parseIdentifier(), typeName: "", defaultValue: nil))
+            else:
+                name = self.parseName("Expected imported name")
+                while self.match(TokenKind.Dot):
+                    name &= "." & self.parseName("Expected module name")
+            var alias = ""
+            if self.match(TokenKind.As):
+                alias = self.parseName("Expected import alias")
+            names.add(name)
+            aliases.add(alias)
             if not self.match(TokenKind.Comma):
                 break
-    self.consume(TokenKind.Colon, "Expected ':' in lambda")
-    LambdaExpr(parameters: parameters, body: self.parseExpression())
-
-proc parseExpression(self: var Parser): Expr =
-    var expression = self.parseOr()
-    if self.tok.kind == TokenKind.If:
-        self.advance()
-        let condition = self.parseOr()
-        self.consume(TokenKind.Else, "Expected 'else' in ternary expression")
-        let elseExpression = self.parseExpression()
-        expression = TernaryExpr(thenExpr: expression, condition: condition,
-                                 elseExpr: elseExpression)
-    elif self.tok.kind in {TokenKind.Assign, TokenKind.AddAssign, TokenKind.SubAssign,
-                           TokenKind.MulAssign, TokenKind.DivAssign, TokenKind.ModAssign,
-                           TokenKind.PowerAssign, TokenKind.FloorDivAssign}:
-        let assignmentOperator = self.tok
-        self.advance()
-        let right = self.parseExpression()
-        if expression of IdentifierExpr:
-            return AssignmentExpr(name: IdentifierExpr(expression).name, value: right,
-                                  typeName: "", operatorKind: assignmentOperator,
-                                  target: expression)
-        if expression of IndexExpr or expression of AttributeExpr:
-            return AssignmentExpr(name: "", value: right, typeName: "",
-                                  operatorKind: assignmentOperator, target: expression)
-        return BinaryExpr(left: expression, right: right, opr: assignmentOperator)
-    expression
-
-proc parseDictEntry(self: var Parser): tuple[key: Expr, value: Expr] =
-    var key: Expr
-    if self.tok.kind == TokenKind.String:
-        key = StringExpr(value: self.tok.value)
-        self.advance()
-    elif self.tok.kind == TokenKind.Identifier:
-        key = StringExpr(value: self.tok.value)
-        self.advance()
+        self.expect(TokenKind.RParen, "Expected ')' after imported names")
     else:
-        key = self.parseExpression()
-    self.consume(TokenKind.Colon, "Expected ':' after dictionary key")
-    (key, self.parseExpression())
-
-proc parsePostfix(self: var Parser): Expr =
-    var expression: Expr
-    let tok = self.tok
-    case tok.kind
-    of TokenKind.Integer:
-        var value: int
-        if tok.value.startsWith("0x") or tok.value.startsWith("0X"):
-            value = parseHexInt(tok.value[2 .. ^1])
-        elif tok.value.startsWith("0b") or tok.value.startsWith("0B"):
-            value = parseBinInt(tok.value[2 .. ^1])
-        elif tok.value.startsWith("0o") or tok.value.startsWith("0O"):
-            value = parseOctInt(tok.value[2 .. ^1])
+        var name = "*"
+        if self.tok.kind == TokenKind.Mul:
+            self.advance()
         else:
-            value = parseInt(tok.value)
+            name = self.parseName("Expected imported name")
+            while self.match(TokenKind.Dot):
+                name &= "." & self.parseName("Expected module name")
+        var alias = ""
+        if self.match(TokenKind.As):
+            alias = self.parseName("Expected import alias")
+        names.add(name)
+        aliases.add(alias)
+    (names, aliases)
+
+proc parseImportExpression(self: var Parser): Expr =
+    let start = self.tok
+    self.expect(TokenKind.Import, "Expected 'import'")
+    var modules: seq[tuple[moduleName: string, alias: string]] = @[]
+    var first = self.parseName("Expected module name")
+    while self.match(TokenKind.Dot):
+        first &= "." & self.parseName("Expected module name")
+    var alias = ""
+    if self.match(TokenKind.As):
+        alias = self.parseName("Expected import alias")
+    modules.add((first, alias))
+    while self.match(TokenKind.Comma):
+        var nextName = self.parseName("Expected module name")
+        while self.match(TokenKind.Dot):
+            nextName &= "." & self.parseName("Expected module name")
+        var nextAlias = ""
+        if self.match(TokenKind.As):
+            nextAlias = self.parseName("Expected import alias")
+        modules.add((nextName, nextAlias))
+    let imported = ImportExpr(moduleName: modules[0].moduleName, names: @[],
+                              aliases: if modules[0].alias.len > 0: @[modules[0].alias] else: @[],
+                              isFrom: false, level: 0)
+    for index in 1 ..< modules.len:
+        imported.extraModules.add(modules[index])
+    imported.sourceLoc = self.locationOf(start)
+    result = imported
+
+proc parseFromExpression(self: var Parser): Expr =
+    let start = self.tok
+    self.expect(TokenKind.From, "Expected 'from'")
+    var level = 0
+    while self.match(TokenKind.Dot):
+        inc level
+    var moduleName = ""
+    if self.tok.kind == TokenKind.Identifier:
+        moduleName = self.parseName("Expected module name")
+        while self.match(TokenKind.Dot):
+            moduleName &= "." & self.parseName("Expected module name")
+    if moduleName.len == 0 and level == 0:
+        self.raiseErrorWithCurrentToken("Expected a module name after 'from'")
+    self.expect(TokenKind.Import, "Expected 'import' after the module name")
+    let imported = self.parseImportNames()
+    result = ImportExpr(moduleName: moduleName, names: imported.names,
+                        aliases: imported.aliases, isFrom: true, level: level)
+    result.sourceLoc = self.locationOf(start)
+
+proc parseTypeDefExpression(self: var Parser): Expr =
+    let start = self.tok
+    self.expect(TokenKind.Typedef, "Expected 'typedef'")
+    let name = self.parseName("Expected a type name")
+    self.expect(TokenKind.Assign, "Expected '=' in a typedef")
+    var types: seq[string] = @[self.parseTypeExpression()]
+    while self.match(TokenKind.BitwiseOr):
+        types.add(self.parseTypeExpression())
+    result = TypeDefExpr(name: name, unionTypes: types)
+    result.sourceLoc = self.locationOf(start)
+
+proc parseDecorators(self: var Parser): seq[Expr] =
+    result = @[]
+    while self.tok.kind == TokenKind.At:
+        let atToken = self.tok
         self.advance()
+        var decorator: Expr
+        if self.tok.kind == TokenKind.Static:
+            decorator = IdentifierExpr(name: "staticmethod")
+            self.advance()
+        else:
+            decorator = self.parsePrimary()
+            while true:
+                if self.match(TokenKind.LParen):
+                    var arguments: seq[CallArgument] = @[]
+                    var positional: seq[Expr] = @[]
+                    var keywords: seq[tuple[name: string, value: Expr]] = @[]
+                    if self.tok.kind != TokenKind.RParen:
+                        while true:
+                            if self.tok.kind == TokenKind.Identifier and
+                               self.peekKind() == TokenKind.Assign:
+                                let name = self.parseName()
+                                self.advance()
+                                let value = self.parseExpression()
+                                arguments.add(CallArgument(kind: argKeyword, name: name,
+                                                           value: value))
+                                keywords.add((name, value))
+                            else:
+                                let value = self.parseExpression()
+                                arguments.add(CallArgument(kind: argPositional, value: value))
+                                positional.add(value)
+                            if not self.match(TokenKind.Comma):
+                                break
+                    self.expect(TokenKind.RParen, "Expected ')' in decorator arguments")
+                    let call = CallExpr(callee: decorator, argumentList: arguments,
+                                        arguments: positional, keywordArguments: keywords)
+                    call.sourceLoc = self.locationOf(atToken)
+                    decorator = call
+                elif self.match(TokenKind.Dot):
+                    let attribute = AttributeExpr(objectExpr: decorator,
+                                                  attribute: self.parseName("Expected attribute name"))
+                    attribute.sourceLoc = self.locationOf(atToken)
+                    decorator = attribute
+                else:
+                    break
+        decorator.sourceLoc = self.locationOf(atToken)
+        result.add(decorator)
+        skipSeparators(self)
+
+# ---- functions and classes --------------------------------------------------
+
+proc parseTypeExpression(self: var Parser): string =
+    ## Type annotations are kept as (normalized) text: `int`, `str | none`,
+    ## `list[int]`, `dict[str, list[int]]`, `Optional[int]`.
+    proc parseType(self: var Parser): string
+    proc parseType(self: var Parser): string =
+        if self.tok.kind == TokenKind.LParen:
+            self.advance()
+            var items: seq[string] = @[]
+            while self.tok.kind != TokenKind.RParen and self.tok.kind != TokenKind.Eof:
+                items.add(parseType(self))
+                if not self.match(TokenKind.Comma):
+                    break
+            self.expect(TokenKind.RParen, "Expected ')' in type")
+            return "(" & items.join(", ") & ")"
+        let name = self.parseName("Expected a type name")
+        result = name
+        if self.match(TokenKind.LBracket):
+            var parameters: seq[string] = @[]
+            while self.tok.kind != TokenKind.RBracket and self.tok.kind != TokenKind.Eof:
+                parameters.add(parseType(self))
+                if not self.match(TokenKind.Comma):
+                    break
+            self.expect(TokenKind.RBracket, "Expected ']' in type")
+            result = name & "[" & parameters.join(", ") & "]"
+    var alternatives: seq[string] = @[parseType(self)]
+    while self.match(TokenKind.BitwiseOr):
+        alternatives.add(parseType(self))
+    alternatives.join("|")
+
+proc parseParameter(self: var Parser): Parameter =
+    if self.tok.kind in {TokenKind.Mul, TokenKind.Star} and
+       self.tok.kind == TokenKind.Star:
+        self.advance()
+        var varargs = Parameter(isVarargs: true)
+        if self.tok.kind in {TokenKind.Comma, TokenKind.RParen, TokenKind.Colon}:
+            return varargs
+        varargs.name = self.parseName("Expected parameter name after '*'")
+        if self.match(TokenKind.Colon):
+            varargs.typeName = self.parseTypeExpression()
+        return varargs
+    if self.tok.kind == TokenKind.StarStar:
+        self.advance()
+        var kwargs = Parameter(isKwargs: true,
+                               name: self.parseName("Expected parameter name after '**'"))
+        if self.match(TokenKind.Colon):
+            kwargs.typeName = self.parseTypeExpression()
+        return kwargs
+    var parameter = Parameter()
+    parameter.name = self.parseName("Expected parameter name")
+    if self.match(TokenKind.Colon):
+        parameter.typeName = self.parseTypeExpression()
+    if self.match(TokenKind.Assign):
+        parameter.defaultValue = self.parseExpression()
+    parameter
+
+proc parseParameters(self: var Parser): seq[Parameter] =
+    self.expect(TokenKind.LParen, "Expected '(' after the function name")
+    var parameters: seq[Parameter] = @[]
+    var seenDefault = false
+    var keywordOnly = false
+    var varargsSeen = false
+    var kwargsSeen = false
+    var names: seq[string] = @[]
+    while self.tok.kind != TokenKind.RParen and self.tok.kind != TokenKind.Eof:
+        let parameter = self.parseParameter()
+        if kwargsSeen:
+            self.raiseErrorWithCurrentToken("'**kwargs' must be the last parameter")
+        if parameter.isVarargs:
+            if varargsSeen:
+                self.raiseErrorWithCurrentToken("Duplicate '*args' parameter")
+            varargsSeen = true
+            keywordOnly = true
+            if parameter.name.len > 0:
+                names.add(parameter.name)
+        elif parameter.isKwargs:
+            kwargsSeen = true
+            names.add(parameter.name)
+        else:
+            if parameter.name in names:
+                self.raiseErrorWithCurrentToken("Duplicate parameter name '" &
+                                                parameter.name & "'")
+            names.add(parameter.name)
+            if parameter.defaultValue != nil:
+                seenDefault = true
+            elif seenDefault and not keywordOnly:
+                self.raiseErrorWithCurrentToken("Non-default parameter '" & parameter.name &
+                                                "' follows a default parameter")
+            if keywordOnly:
+                var keywordParameter = parameter
+                keywordParameter.keywordOnly = true
+                parameters.add(keywordParameter)
+            else:
+                parameters.add(parameter)
+        if not self.match(TokenKind.Comma):
+            break
+    self.expect(TokenKind.RParen, "Expected ')' after parameters")
+    parameters
+
+proc parseFunctionNameAndSignature(self: var Parser):
+        tuple[name: string, generics: seq[string], parameters: seq[Parameter],
+              returnType: string, body: seq[Expr]] =
+    discard self.match(TokenKind.Func)
+    if self.tok.kind != TokenKind.Lambda:
+        discard self.match(TokenKind.Function)
+    if self.tok.kind == TokenKind.Identifier:
+        result.name = self.parseName()
+    if self.match(TokenKind.LBracket):
+        if self.tok.kind != TokenKind.RBracket:
+            result.generics.add(self.parseName("Expected generic parameter"))
+            while self.match(TokenKind.Comma):
+                result.generics.add(self.parseName("Expected generic parameter"))
+        self.expect(TokenKind.RBracket, "Expected ']' after generic parameters")
+    result.parameters = self.parseParameters()
+    if self.match(TokenKind.Arrow):
+        result.returnType = self.parseTypeExpression()
+    elif self.match(TokenKind.Colon):
+        result.returnType = self.parseTypeExpression()
+    result.body = self.parseBlock()
+
+proc parseFunctionExpression(self: var Parser, start: Token,
+                             isAsync = false, decorators: seq[Expr] = @[]): Expr =
+    let signature = self.parseFunctionNameAndSignature()
+    var function = FunctionExpr(name: signature.name, parameters: signature.parameters,
+                                returnType: signature.returnType,
+                                generics: signature.generics, body: signature.body,
+                                isAsync: isAsync, decorators: decorators)
+    function.sourceLoc = self.locationOf(start)
+    function
+
+proc parseClassExpression(self: var Parser, start: Token,
+                          decorators: seq[Expr] = @[]): Expr =
+    self.expect(TokenKind.Class, "Expected 'class'")
+    let name = self.parseName("Expected a class name")
+    var bases: seq[Expr] = @[]
+    if self.match(TokenKind.LParen):
+        while self.tok.kind != TokenKind.RParen and self.tok.kind != TokenKind.Eof:
+            bases.add(self.parseOr())
+            if not self.match(TokenKind.Comma):
+                break
+        self.expect(TokenKind.RParen, "Expected ')' after base classes")
+    discard self.match(TokenKind.Do)
+    self.expect(TokenKind.LBrace, "Expected '{' at the start of the class body")
+    skipSeparators(self)
+    var body: seq[Expr] = @[]
+    while self.tok.kind != TokenKind.RBrace and self.tok.kind != TokenKind.Eof:
+        if self.tok.kind == TokenKind.At:
+            let classDecorators = self.parseDecorators()
+            let functionStart = self.tok
+            if self.tok.kind != TokenKind.Function:
+                self.raiseErrorWithCurrentToken("A method decorator must precede 'func ...'")
+            body.add(self.parseFunctionExpression(functionStart, false, classDecorators))
+        elif self.tok.kind == TokenKind.Async:
+            let asyncStart = self.tok
+            self.advance()
+            if self.tok.kind != TokenKind.Function:
+                self.raiseErrorWithCurrentToken("Expected 'func' after 'async'")
+            body.add(self.parseFunctionExpression(asyncStart, true))
+        elif self.tok.kind == TokenKind.Function:
+            body.add(self.parseFunctionExpression(self.tok))
+        elif self.tok.kind == TokenKind.Class:
+            body.add(self.parseClassExpression(self.tok))
+        else:
+            body.add(self.parseStatement())
+        skipSeparators(self)
+    self.expect(TokenKind.RBrace, "Expected '}' at the end of the class body")
+    result = ClassExpr(name: name, bases: bases, body: body, decorators: decorators)
+    result.sourceLoc = self.locationOf(start)
+
+# ---- expression operators ---------------------------------------------------
+
+proc parseCallArguments(self: var Parser): tuple[list: seq[CallArgument],
+                                                 positional: seq[Expr],
+                                                 keywords: seq[tuple[name: string, value: Expr]]] =
+    var seenKeyword = initTable[string, bool]()
+    var seenStar = false
+    while self.tok.kind != TokenKind.RParen and self.tok.kind != TokenKind.Eof:
+        if self.tok.kind == TokenKind.StarStar:
+            self.advance()
+            let value = self.parseExpression()
+            result.list.add(CallArgument(kind: argStarStar, value: value))
+            seenStar = true
+        elif self.tok.kind == TokenKind.Star:
+            self.advance()
+            let value = self.parseExpression()
+            result.list.add(CallArgument(kind: argStar, value: value))
+            seenStar = true
+        elif self.tok.kind == TokenKind.Identifier and self.peekKind() == TokenKind.Assign:
+            let name = self.parseName()
+            self.advance()
+            if name in seenKeyword:
+                self.raiseErrorWithCurrentToken("Duplicate keyword argument '" & name & "'")
+            seenKeyword[name] = true
+            let value = self.parseExpression()
+            result.list.add(CallArgument(kind: argKeyword, name: name, value: value))
+            result.keywords.add((name, value))
+        else:
+            if seenKeyword.len > 0 or seenStar:
+                self.raiseErrorWithCurrentToken("Positional argument cannot follow a keyword argument")
+            let value = self.parseExpression()
+            result.list.add(CallArgument(kind: argPositional, value: value))
+            result.positional.add(value)
+        if not self.match(TokenKind.Comma):
+            break
+
+proc parseSubscriptSuffix(self: var Parser, target: Expr): Expr =
+    ## After '[' has been consumed: index, slice `[a:b:c]`, or a tuple index.
+    proc slicePart(self: var Parser): Expr =
+        if self.tok.kind in {TokenKind.Colon, TokenKind.RBracket}:
+            return nil
+        self.parseOr()
+    var first: Expr = nil
+    if self.tok.kind != TokenKind.Colon:
+        first = self.parseExpression()
+    if self.tok.kind == TokenKind.Colon:
+        self.advance()
+        let stop = slicePart(self)
+        var step: Expr = nil
+        if self.match(TokenKind.Colon):
+            step = slicePart(self)
+        self.expect(TokenKind.RBracket, "Expected ']' at the end of the slice")
+        return SliceExpr(objectExpr: target, start: first, stop: stop, step: step)
+    if self.tok.kind == TokenKind.Comma:
+        var elements: seq[Expr] = @[]
+        if first != nil:
+            elements.add(first)
+        while self.match(TokenKind.Comma):
+            if self.tok.kind == TokenKind.RBracket:
+                break
+            elements.add(self.parseExpression())
+        self.expect(TokenKind.RBracket, "Expected ']' at the end of the index")
+        return IndexExpr(objectExpr: target, index: TupleExpr(elements: elements))
+    self.expect(TokenKind.RBracket, "Expected ']' at the end of the index")
+    IndexExpr(objectExpr: target, index: first)
+
+proc parsePrimary(self: var Parser): Expr =
+    let start = self.tok
+    var expression: Expr
+    case self.tok.kind
+    of TokenKind.Integer:
+        let token = self.nextToken()
+        var value: int
+        try:
+            if token.value.startsWith("0x"):
+                value = parseHexInt(token.value[2 .. ^1])
+            elif token.value.startsWith("0b"):
+                value = parseBinInt(token.value[2 .. ^1])
+            elif token.value.startsWith("0o"):
+                value = parseOctInt(token.value[2 .. ^1])
+            else:
+                value = parseInt(token.value.replace("_", ""))
+        except ValueError:
+            self.raiseError("Integer literal out of range", token)
         expression = IntegerExpr(value: value)
     of TokenKind.Float:
-        expression = FloatExpr(value: parseFloat(tok.value))
-        self.advance()
+        let token = self.nextToken()
+        try:
+            expression = FloatExpr(value: parseFloat(token.value))
+        except ValueError:
+            self.raiseError("Invalid float literal", token)
     of TokenKind.String:
-        expression = StringExpr(value: tok.value)
-        self.advance()
-    of TokenKind.Fstring:
-        let text = if tok.fstringValue.len > 0: tok.fstringValue[0].value else: ""
-        self.advance()
-        var parts: seq[Expr] = @[]
-        var start = 0
-        while start < text.len:
-            let openAt = text.find("${", start)
-            if openAt < 0:
-                if start < text.len:
-                    parts.add(StringExpr(value: text[start .. ^1]))
-                break
-            if openAt > start:
-                parts.add(StringExpr(value: text[start ..< openAt]))
-            let closeAt = text.find("}", openAt + 2)
-            if closeAt < 0:
-                parts.add(StringExpr(value: text[openAt .. ^1]))
-                break
-            let name = text[openAt + 2 ..< closeAt].strip()
-            if name.len > 0:
-                parts.add(IdentifierExpr(name: name))
-            start = closeAt + 1
-        expression = FStringExpr(parts: parts)
+        let token = self.nextToken()
+        if "${" in token.value:
+            expression = self.buildFString(token)
+        else:
+            expression = StringExpr(value: token.value)
     of TokenKind.True:
         self.advance()
         expression = BoolExpr(value: true)
@@ -534,12 +786,21 @@ proc parsePostfix(self: var Parser): Expr =
         self.advance()
         expression = NoneExpr()
     of TokenKind.Identifier:
-        let name = tok.value
-        self.advance()
-        expression = IdentifierExpr(name: name)
+        expression = IdentifierExpr(name: self.nextToken().value)
     of TokenKind.Super:
-        self.advance()
+        let token = self.nextToken()
         expression = IdentifierExpr(name: "super")
+        discard token
+    of TokenKind.Lambda:
+        expression = self.parseLambdaExpression()
+    of TokenKind.If:
+        expression = self.parseIfExpression()
+    of TokenKind.Await:
+        self.advance()
+        let value = self.parseUnary()
+        let awaitExpr = AwaitExpr(value: value)
+        awaitExpr.sourceLoc = self.locationOf(start)
+        expression = awaitExpr
     of TokenKind.LParen:
         self.advance()
         if self.tok.kind == TokenKind.RParen:
@@ -547,138 +808,459 @@ proc parsePostfix(self: var Parser): Expr =
             expression = TupleExpr(elements: @[])
         else:
             let first = self.parseExpression()
-            if self.match(TokenKind.Comma):
+            if self.tok.kind == TokenKind.Comma:
                 var elements: seq[Expr] = @[first]
-                if self.tok.kind != TokenKind.RParen:
+                while self.match(TokenKind.Comma):
+                    if self.tok.kind == TokenKind.RParen:
+                        break
                     elements.add(self.parseExpression())
-                    while self.match(TokenKind.Comma):
-                        if self.tok.kind == TokenKind.RParen:
-                            break
-                        elements.add(self.parseExpression())
-                self.consume(TokenKind.RParen, "Expected ')'")
+                self.expect(TokenKind.RParen, "Expected ')'")
                 expression = TupleExpr(elements: elements)
             else:
-                self.consume(TokenKind.RParen, "Expected ')'")
+                self.expect(TokenKind.RParen, "Expected ')'")
                 expression = first
     of TokenKind.LBracket:
         self.advance()
         var elements: seq[Expr] = @[]
-        if self.tok.kind != TokenKind.RBracket:
+        while self.tok.kind != TokenKind.RBracket and self.tok.kind != TokenKind.Eof:
             elements.add(self.parseExpression())
-            while self.match(TokenKind.Comma):
-                if self.tok.kind == TokenKind.RBracket:
-                    break
-                elements.add(self.parseExpression())
-        self.consume(TokenKind.RBracket, "Expected ']'")
+            if not self.match(TokenKind.Comma):
+                break
+        self.expect(TokenKind.RBracket, "Expected ']' at the end of the list")
         expression = ListExpr(elements: elements)
     of TokenKind.LBrace:
-        self.advance()
-        if self.tok.kind == TokenKind.RBrace:
-            self.advance()
-            expression = DictExpr(keys: @[], values: @[])
-        elif self.hasColonBeforeRBrace():
-            var keys: seq[Expr] = @[]
-            var values: seq[Expr] = @[]
-            let entry = self.parseDictEntry()
-            keys.add(entry.key)
-            values.add(entry.value)
-            while self.match(TokenKind.Comma):
-                if self.tok.kind == TokenKind.RBrace:
-                    break
-                let nextEntry = self.parseDictEntry()
-                keys.add(nextEntry.key)
-                values.add(nextEntry.value)
-            self.consume(TokenKind.RBrace, "Expected '}'")
-            expression = DictExpr(keys: keys, values: values)
-        else:
-            var elements: seq[Expr] = @[]
-            if self.tok.kind != TokenKind.RBrace:
-                elements.add(self.parseExpression())
-                while self.match(TokenKind.Comma):
-                    if self.tok.kind == TokenKind.RBrace:
-                        break
-                    elements.add(self.parseExpression())
-            self.consume(TokenKind.RBrace, "Expected '}'")
-            expression = SetExpr(elements: elements)
-    of TokenKind.Lambda:
-        expression = self.parseLambdaExpression()
-    of TokenKind.Await:
-        self.advance()
-        expression = AwaitExpr(value: self.parseUnary())
+        expression = self.parseBraceLiteral()
     else:
-        self.raiseErrorWithCurrentToken("Unexpected token in expression")
-
-    while true:
-        if self.match(TokenKind.LParen):
-            var arguments: seq[tuple[name: string, value: Expr]] = @[]
-            if self.tok.kind != TokenKind.RParen:
-                if self.tok.kind == TokenKind.Identifier and self.peekKindAfterIdentifier() == TokenKind.Assign:
-                    let name = self.parseIdentifier()
-                    self.consume(TokenKind.Assign, "Expected '='")
-                    arguments.add((name, self.parseExpression()))
-                    while self.match(TokenKind.Comma):
-                        if self.tok.kind == TokenKind.Identifier and self.peekKindAfterIdentifier() == TokenKind.Assign:
-                            let keywordName = self.parseIdentifier()
-                            self.consume(TokenKind.Assign, "Expected '='")
-                            arguments.add((keywordName, self.parseExpression()))
-                        else:
-                            arguments.add(("", self.parseExpression()))
-                else:
-                    arguments.add(("", self.parseExpression()))
-                    while self.match(TokenKind.Comma):
-                        arguments.add(("", self.parseExpression()))
-            self.consume(TokenKind.RParen, "Expected ')' after arguments")
-            expression = CallExpr(callee: expression, arguments:
-                block:
-                    var positional: seq[Expr] = @[]
-                    for argument in arguments:
-                        positional.add(argument.value)
-                    positional,
-                keywordArguments: arguments)
-        elif self.match(TokenKind.LBracket):
-            let index = self.parseExpression()
-            self.consume(TokenKind.RBracket, "Expected ']'")
-            expression = IndexExpr(objectExpr: expression, index: index)
-        elif self.match(TokenKind.Dot):
-            let attribute = self.parseIdentifier("Expected attribute name")
-            expression = AttributeExpr(objectExpr: expression, attribute: attribute)
-        else:
-            break
-    expression.sourceLoc = SourceLocation(line: tok.line, column: tok.column)
+        self.raiseErrorWithCurrentToken("Unexpected " & $self.tok & " in an expression")
+    expression.sourceLoc = self.locationOf(start)
     expression
 
-proc peekKindAfterIdentifier(self: Parser): TokenKind =
-    if self.pos < self.tokens.len:
-        self.tokens[self.pos].kind
-    else:
-        TokenKind.Eof
+proc buildFString(self: var Parser, token: Token): Expr =
+    ## Splits `text ${expression} text` into literal and expression parts.
+    let text = token.value
+    var parts: seq[Expr] = @[]
+    var index = 0
+    while index < text.len:
+        let open = text.find("${", index)
+        if open < 0:
+            if index < text.len:
+                parts.add(StringExpr(value: text[index .. ^1]))
+            break
+        if open > index:
+            parts.add(StringExpr(value: text[index ..< open]))
+        var close = -1
+        var depth = 0
+        var cursor = open + 2
+        while cursor < text.len:
+            if text[cursor] == '{':
+                inc depth
+            elif text[cursor] == '}':
+                if depth == 0:
+                    close = cursor
+                    break
+                dec depth
+            cursor.inc
+        if close < 0:
+            self.raiseError("Unterminated interpolation in string literal: missing '}'",
+                            token)
+        let expressionText = text[open + 2 ..< close].strip()
+        if expressionText.len == 0:
+            self.raiseError("Empty interpolation in string literal", token)
+        var inner = newSourceParser(expressionText, "f-string")
+        var parsed: Expr
+        try:
+            parsed = inner.parseExpression()
+            if inner.currentKind() notin {TokenKind.Newline, TokenKind.Eof, TokenKind.Semicolon}:
+                self.raiseError("Unexpected " & $inner.tok & " in interpolation", token)
+        except NoStackError as error:
+            raise newSyntaxError(self.filePath, "in interpolation: " & error.message,
+                                 token.line, token.column, self.tokenSource(token))
+        parts.add(parsed)
+        index = close + 1
+    let fstring = FStringExpr(parts: parts)
+    fstring.sourceLoc = self.locationOf(token)
+    fstring
 
-proc hasColonBeforeRBrace(self: Parser): bool =
-    var index = self.pos
-    var depth = 0
-    while index < self.tokens.len:
-        let kind = self.tokens[index].kind
-        case kind
-        of TokenKind.LBrace:
-            inc depth
-        of TokenKind.RBrace:
-            if depth == 0:
+proc parseBraceLiteral(self: var Parser): Expr =
+    let start = self.tok
+    self.expect(TokenKind.LBrace, "Expected '{'")
+    if self.tok.kind == TokenKind.RBrace:
+        self.advance()
+        return DictExpr(keys: @[], values: @[])
+    var firstKey: Expr
+    var isDict = false
+    if self.tok.kind == TokenKind.Identifier and self.peekKind() == TokenKind.Colon:
+        firstKey = StringExpr(value: self.tok.value)
+        self.advance()
+        isDict = true
+    else:
+        firstKey = self.parseExpression()
+    if self.tok.kind == TokenKind.Colon:
+        isDict = true
+    if isDict:
+        var keys: seq[Expr] = @[]
+        var values: seq[Expr] = @[]
+        self.expect(TokenKind.Colon, "Expected ':' in a dictionary entry")
+        keys.add(firstKey)
+        values.add(self.parseExpression())
+        while self.match(TokenKind.Comma):
+            if self.tok.kind == TokenKind.RBrace:
                 break
-            dec depth
-        of TokenKind.Colon:
-            if depth == 0:
-                return true
+            if self.tok.kind == TokenKind.Identifier and self.peekKind() == TokenKind.Colon:
+                keys.add(StringExpr(value: self.tok.value))
+                self.advance()
+            else:
+                keys.add(self.parseExpression())
+            self.expect(TokenKind.Colon, "Expected ':' in a dictionary entry")
+            values.add(self.parseExpression())
+        self.expect(TokenKind.RBrace, "Expected '}' at the end of the dictionary")
+        return DictExpr(keys: keys, values: values)
+    var elements: seq[Expr] = @[firstKey]
+    while self.match(TokenKind.Comma):
+        if self.tok.kind == TokenKind.RBrace:
+            break
+        elements.add(self.parseExpression())
+    self.expect(TokenKind.RBrace, "Expected '}' at the end of the set")
+    discard start
+    SetExpr(elements: elements)
+
+proc parsePostfix(self: var Parser): Expr =
+    var expression = self.parsePrimary()
+    while true:
+        case self.tok.kind
+        of TokenKind.LParen:
+            self.advance()
+            let arguments = self.parseCallArguments()
+            self.expect(TokenKind.RParen, "Expected ')' after the arguments")
+            let call = CallExpr(callee: expression, argumentList: arguments.list,
+                                arguments: arguments.positional,
+                                keywordArguments: arguments.keywords)
+            call.sourceLoc = expression.sourceLoc
+            expression = call
+        of TokenKind.LBracket:
+            self.advance()
+            let subscript = self.parseSubscriptSuffix(expression)
+            subscript.sourceLoc = expression.sourceLoc
+            expression = subscript
+        of TokenKind.Dot:
+            self.advance()
+            let attribute = AttributeExpr(objectExpr: expression,
+                                          attribute: self.parseName("Expected an attribute name"))
+            attribute.sourceLoc = expression.sourceLoc
+            expression = attribute
         else:
-            discard
+            break
+    expression
+
+proc parsePower(self: var Parser): Expr =
+    let left = self.parsePostfix()
+    if self.tok.kind == TokenKind.Power:
+        let operatorToken = self.nextToken()
+        let right = self.parseUnary()
+        let binary = BinaryExpr(left: left, right: right, opr: operatorToken)
+        binary.sourceLoc = left.sourceLoc
+        return binary
+    left
+
+proc parseUnary(self: var Parser): Expr =
+    if self.tok.kind in {TokenKind.Add, TokenKind.Sub, TokenKind.BitwiseNot}:
+        let operatorToken = self.nextToken()
+        let operand = self.parseUnary()
+        let unary = UnaryExpr(operand: operand, opr: operatorToken)
+        unary.sourceLoc = self.locationOf(operatorToken)
+        return unary
+    self.parsePower()
+
+proc binaryLevel(self: var Parser, kinds: openArray[TokenKind],
+                 next: proc(self: var Parser): Expr {.nimcall.}): Expr =
+    result = next(self)
+    while self.tok.kind in kinds:
+        let operatorToken = self.nextToken()
+        let right = next(self)
+        let binary = BinaryExpr(left: result, right: right, opr: operatorToken)
+        binary.sourceLoc = result.sourceLoc
+        result = binary
+
+proc parseMultiplicative(self: var Parser): Expr =
+    binaryLevel(self, [TokenKind.Mul, TokenKind.Div, TokenKind.FloorDiv, TokenKind.Mod],
+                parseUnary)
+
+proc parseAdditive(self: var Parser): Expr =
+    binaryLevel(self, [TokenKind.Add, TokenKind.Sub], parseMultiplicative)
+
+proc parseShift(self: var Parser): Expr =
+    binaryLevel(self, [TokenKind.ShiftLeft, TokenKind.ShiftRight], parseAdditive)
+
+proc parseBitwiseAnd(self: var Parser): Expr =
+    binaryLevel(self, [TokenKind.BitwiseAnd], parseShift)
+
+proc parseBitwiseXor(self: var Parser): Expr =
+    binaryLevel(self, [TokenKind.BitwiseXor], parseBitwiseAnd)
+
+proc parseBitwiseOr(self: var Parser): Expr =
+    binaryLevel(self, [TokenKind.BitwiseOr], parseBitwiseXor)
+
+proc parseComparison(self: var Parser): Expr =
+    let first = self.parseBitwiseOr()
+    var operands: seq[Expr] = @[first]
+    var operators: seq[Token] = @[]
+    while true:
+        var operatorToken = self.tok
+        case operatorToken.kind
+        of TokenKind.EqEq, TokenKind.Neq, TokenKind.Lt, TokenKind.LtEq,
+           TokenKind.Gt, TokenKind.GtEq, TokenKind.In:
+            self.advance()
+        of TokenKind.Not:
+            self.advance()
+            if self.tok.kind != TokenKind.In:
+                self.raiseError("Expected 'in' after 'not' in a comparison", operatorToken)
+            operatorToken = Token(kind: TokenKind.NotIn, value: "not in",
+                                  line: operatorToken.line, column: operatorToken.column)
+            self.advance()
+        of TokenKind.Is:
+            self.advance()
+            if self.tok.kind == TokenKind.Not:
+                operatorToken = Token(kind: TokenKind.IsNot, value: "is not",
+                                      line: operatorToken.line, column: operatorToken.column)
+                self.advance()
+        else:
+            break
+        operands.add(self.parseBitwiseOr())
+        operators.add(operatorToken)
+    if operators.len == 0:
+        return first
+    if operators.len == 1:
+        let binary = BinaryExpr(left: operands[0], right: operands[1], opr: operators[0])
+        binary.sourceLoc = first.sourceLoc
+        return binary
+    let comparison = CompareExpr(operands: operands, operators: operators)
+    comparison.sourceLoc = first.sourceLoc
+    comparison
+
+proc parseNot(self: var Parser): Expr =
+    if self.tok.kind == TokenKind.Not:
+        let operatorToken = self.nextToken()
+        let operand = self.parseNot()
+        let unary = UnaryExpr(operand: operand, opr: operatorToken)
+        unary.sourceLoc = self.locationOf(operatorToken)
+        return unary
+    self.parseComparison()
+
+proc parseAnd(self: var Parser): Expr =
+    binaryLevel(self, [TokenKind.And], parseNot)
+
+proc parseOr(self: var Parser): Expr =
+    binaryLevel(self, [TokenKind.Or], parseAnd)
+
+proc parseExpression(self: var Parser): Expr =
+    var expression: Expr
+    if self.tok.kind == TokenKind.Lambda:
+        expression = self.parseLambdaExpression()
+    else:
+        expression = self.parseOr()
+        if self.tok.kind == TokenKind.If:
+            self.advance()
+            let condition = self.parseOr()
+            self.expect(TokenKind.Else, "Expected 'else' in a conditional expression")
+            let elseExpression = self.parseExpression()
+            let ternary = TernaryExpr(thenExpr: expression, condition: condition,
+                                      elseExpr: elseExpression)
+            ternary.sourceLoc = expression.sourceLoc
+            expression = ternary
+
+    # assignment (right associative): target = value, target += value
+    if self.tok.kind.isAssignmentKind():
+        if expression of TupleExpr:
+            let tupleExpr = TupleExpr(expression)
+            var targets: seq[Expr] = @[]
+            var rest: Expr = nil
+            for element in tupleExpr.elements:
+                if element of IdentifierExpr or element of AttributeExpr or
+                   element of IndexExpr:
+                    targets.add(element)
+                else:
+                    self.raiseError("Invalid assignment target", self.tokens[max(0, self.pos - 2)])
+            let operatorToken = self.nextToken()
+            if operatorToken.kind != TokenKind.Assign:
+                self.raiseError("Augmented assignment needs a single target", operatorToken)
+            let value = self.parseExpression()
+            let targetExpr = TargetExpr(elements: targets, rest: rest, kind: TokenKind.Comma)
+            targetExpr.sourceLoc = expression.sourceLoc
+            let assignment = AssignmentExpr(name: "", value: value, operatorKind: operatorToken,
+                                           target: targetExpr)
+            assignment.sourceLoc = expression.sourceLoc
+            return assignment
+        if expression of IdentifierExpr or expression of AttributeExpr or
+           expression of IndexExpr:
+            let operatorToken = self.nextToken()
+            let value = self.parseExpression()
+            let name = if expression of IdentifierExpr: IdentifierExpr(expression).name else: ""
+            let assignment = AssignmentExpr(name: name, value: value, operatorKind: operatorToken,
+                                            target: expression)
+            assignment.sourceLoc = expression.sourceLoc
+            return assignment
+        self.raiseError("Invalid assignment target", self.tokens[max(0, self.pos - 2)])
+    expression
+
+# ---- statements -------------------------------------------------------------
+
+proc looksLikeTupleTarget(self: Parser): bool =
+    ## True when the statement begins with `a, b, ... =` (a multi-target
+    ## assignment) rather than with an expression.
+    var index = self.pos - 1
+    var depth = 0
+    var sawComma = false
+    while index >= 0 and index < self.tokens.len:
+        let kind = self.tokens[index].kind
+        if kind in {TokenKind.LParen, TokenKind.LBracket, TokenKind.LBrace}:
+            inc depth
+        elif kind in {TokenKind.RParen, TokenKind.RBracket, TokenKind.RBrace}:
+            dec depth
+            if depth < 0:
+                return false
+        elif kind == TokenKind.Comma:
+            if depth == 0:
+                sawComma = true
+        elif kind == TokenKind.Assign:
+            return sawComma and depth == 0
+        elif kind in {TokenKind.Newline, TokenKind.Semicolon, TokenKind.Eof}:
+            return false
         inc index
     false
 
+proc parseTupleAssignment(self: var Parser, start: Token): Expr =
+    ## Parses `target, target, [*rest] = value` / `[t1, t2] = value`.
+    var elements: seq[Expr] = @[]
+    var rest: Expr = nil
+    while true:
+        if self.tok.kind == TokenKind.Star:
+            self.advance()
+            rest = self.parseTarget()
+        else:
+            elements.add(self.parseTarget())
+        if not self.match(TokenKind.Comma):
+            break
+        if self.tok.kind in {TokenKind.Newline, TokenKind.Semicolon, TokenKind.Eof,
+                             TokenKind.RBrace}:
+            self.raiseErrorWithCurrentToken("Expected another assignment target after ','")
+    let pattern = TargetExpr(elements: elements, rest: rest, kind: TokenKind.Comma)
+    pattern.sourceLoc = self.locationOf(start)
+    let operatorToken = self.tok
+    if operatorToken.kind != TokenKind.Assign:
+        self.raiseErrorWithCurrentToken("Expected '=' after the assignment targets")
+    self.advance()
+    result = AssignmentExpr(name: "", value: self.parseExpression(),
+                            operatorKind: operatorToken, target: pattern)
+
+proc parseSimpleStatement(self: var Parser): Expr =
+    skipSeparators(self)
+    let start = self.tok
+    case start.kind
+    of TokenKind.Return:
+        self.advance()
+        var value: Expr = nil
+        if not self.atStatementEnd():
+            value = self.parseExpression()
+        result = ReturnExpr(value: value)
+    of TokenKind.Break:
+        self.advance()
+        result = BreakExpr()
+    of TokenKind.Continue:
+        self.advance()
+        result = ContinueExpr()
+    of TokenKind.Pass:
+        self.advance()
+        result = PassExpr()
+    of TokenKind.Raise:
+        result = self.parseRaiseExpression()
+    of TokenKind.If:
+        result = self.parseIfExpression()
+    of TokenKind.While:
+        result = self.parseWhileExpression()
+    of TokenKind.For:
+        result = self.parseForExpression()
+    of TokenKind.Try:
+        result = self.parseTryExpression()
+    of TokenKind.Class:
+        result = self.parseClassExpression(start)
+    of TokenKind.Import:
+        result = self.parseImportExpression()
+    of TokenKind.From:
+        result = self.parseFromExpression()
+    of TokenKind.Typedef:
+        result = self.parseTypeDefExpression()
+    of TokenKind.Global:
+        self.raiseError("'global' is reserved but not supported yet", start)
+    of TokenKind.Async:
+        self.advance()
+        if self.tok.kind == TokenKind.For:
+            result = self.parseForExpression(true)
+        else:
+            self.expect(TokenKind.Function, "Expected 'func' or 'for' after 'async'")
+            result = self.parseFunctionExpression(start, true)
+    of TokenKind.Function:
+        result = self.parseFunctionExpression(start)
+    of TokenKind.LBracket:
+        # `[a, b] = value`
+        self.advance()
+        if self.tok.kind == TokenKind.RBracket:
+            self.raiseErrorWithCurrentToken("Empty assignment target")
+        let pattern = self.parseTupleTarget(self.parseTarget(), TokenKind.RBracket)
+        let operatorToken = self.tok
+        if operatorToken.kind != TokenKind.Assign:
+            self.raiseErrorWithCurrentToken("Expected '=' after the assignment target")
+        self.advance()
+        result = AssignmentExpr(name: "", value: self.parseExpression(),
+                                operatorKind: operatorToken, target: pattern)
+    of TokenKind.Identifier:
+        if self.peekKind() == TokenKind.Colon:
+            # typed declaration: name:type = value
+            let nameToken = self.tok
+            self.advance()
+            self.advance()
+            let typeName = self.parseTypeExpression()
+            if self.tok.kind != TokenKind.Assign and not self.tok.kind.isAssignmentKind():
+                self.raiseErrorWithCurrentToken("Expected '=' after the type annotation")
+            let operatorToken = self.nextToken()
+            let value = self.parseExpression()
+            let target = IdentifierExpr(name: nameToken.value)
+            target.sourceLoc = self.locationOf(nameToken)
+            result = AssignmentExpr(name: nameToken.value, value: value,
+                                    typeName: typeName, operatorKind: operatorToken,
+                                    target: target)
+        elif self.looksLikeTupleTarget():
+            result = self.parseTupleAssignment(start)
+        else:
+            result = self.parseExpression()
+    else:
+        result = self.parseExpression()
+    if result.sourceLoc.line == 0:
+        result.sourceLoc = self.locationOf(start)
+
+proc parseStatement(self: var Parser): Expr =
+    skipSeparators(self)
+    if self.tok.kind == TokenKind.At:
+        let decorators = self.parseDecorators()
+        let start = self.tok
+        if self.tok.kind == TokenKind.Async:
+            self.advance()
+            self.expect(TokenKind.Function, "Expected 'func' after 'async'")
+            return self.parseFunctionExpression(start, true, decorators)
+        if self.tok.kind == TokenKind.Class:
+            return self.parseClassExpression(start, decorators)
+        if self.tok.kind != TokenKind.Function:
+            self.raiseErrorWithCurrentToken("A decorator must precede a function or class declaration")
+        return self.parseFunctionExpression(start, false, decorators)
+    self.parseSimpleStatement()
+
 proc parse*(self: var Parser): Programs =
-    var programs = Programs(statements: @[])
+    result = Programs(statements: @[])
     skipSeparators(self)
     while self.tok.kind != TokenKind.Eof:
-        programs.statements.add(self.parseStatement())
-        if self.tok.kind notin {TokenKind.Newline, TokenKind.Semicolon, TokenKind.Eof}:
-            continue
+        result.statements.add(self.parseStatement())
+        if self.tok.kind notin {TokenKind.Newline, TokenKind.Semicolon, TokenKind.Eof,
+                                TokenKind.RBrace}:
+            self.raiseErrorWithCurrentToken("Expected a newline or ';' after the statement")
         skipSeparators(self)
-    programs
+
+        skipSeparators(self)

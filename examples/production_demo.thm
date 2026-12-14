@@ -17,12 +17,5 @@ for item in items do {
 }
 
 
-func f() do{
-    raise ValueError("ahahhaah")
-}
 
-func f2() do{f()}
-
-func f3() do{f2()}
-
-f3()
+write(person)

@@ -1,27 +1,527 @@
-from ../parser/ast import Value, ValueKind, intValue, floatValue, stringValue,
-    boolValue, noneValue
+#
+# Core built-in *functions* of Thm. These are language built-ins, not a
+# standard-library module: nothing here performs file, network or OS access.
+#
+# The registry below is the single source of truth. The interpreter installs
+# exactly this table into the global scope, so adding a built-in never requires
+# touching a second list. Built-ins receive the interpreter as `RootRef`; only
+# the handful that need runtime facilities (iterators, class checks, dynamic
+# attribute access) through hook procs that the interpreter installs.
+#
 
-proc builtinNames*(): seq[string] =
-    @["write", "print", "len", "str", "isinstance", "range"]
+import std/tables
+import std/strutils
+import std/math
+import std/algorithm
+import std/hashes
 
-proc builtinLen*(arguments: seq[Value]): Value =
-    if arguments.len != 1:
-        raise newException(ValueError, "len expects one argument")
-    case arguments[0].kind
-    of vkString:
-        intValue(arguments[0].stringValue.len)
-    of vkList:
-        intValue(arguments[0].listValue.len)
-    of vkDict:
-        intValue(arguments[0].dictValue.len)
-    of vkTuple:
-        intValue(arguments[0].tupleValue.len)
-    of vkSet:
-        intValue(arguments[0].setValue.len)
-    else:
-        raise newException(ValueError, "len requires a sized value")
+import ../parser/ast
+import ../runtime/values
+import ../runtime/methods
 
-proc builtinIsInstance*(arguments: seq[Value]): Value =
-    if arguments.len != 2:
-        raise newException(ValueError, "isinstance expects two arguments")
-    boolValue(arguments[0].kind == arguments[1].kind)
+type
+    BuiltinFn* = proc(interpreter: RootRef, arguments: seq[Value],
+                      keywords: seq[tuple[name: string, value: Value]]): Value
+
+    BuiltinRegistry* = object
+        ## The name -> implementation table; the single list of built-ins.
+        functions*: Table[string, BuiltinFn]
+
+    BuiltinHooks* = object
+        ## Hooks installed by the interpreter so built-ins can reach runtime
+        ## facilities without importing the interpreter (no import cycle).
+        typeNameOf*: proc(value: Value): string
+        makeIterator*: proc(value: Value): seq[Value]
+        caseOf*: proc(value: Value, candidate: Value): bool
+        attributeOf*: proc(value: Value, name: string): Value
+        setAttributeOf*: proc(value: Value, name: string, newValue: Value)
+
+var hooks*: BuiltinHooks
+
+proc installHooks*(newHooks: BuiltinHooks) =
+    hooks = newHooks
+
+proc expectCount(name: string, arguments: seq[Value], low, high: int) =
+    if arguments.len < low or arguments.len > high:
+        let expected =
+            if low == high: $low
+            else: $low & " to " & $high
+        fail("TypeError", name & "() takes " & expected & " arguments but " &
+             $arguments.len & " were given")
+
+proc expectNoKeywords(name: string,
+                      keywords: seq[tuple[name: string, value: Value]]) =
+    if keywords.len > 0:
+        fail("TypeError", name & "() got an unexpected keyword argument '" &
+             keywords[0].name & "'")
+
+proc parseDecimalInt(text: string, base: int): int =
+    ## Parses `text` in an explicit base (2..36), raising ValueError.
+    var sign = 1
+    var body = text
+    if body.len > 0 and (body[0] == '-' or body[0] == '+'):
+        if body[0] == '-': sign = -1
+        body = body[1 .. ^1]
+    if body.len == 0:
+        raise newException(ValueError, "empty number")
+    var value = 0
+    for c in body:
+        let digit =
+            if c in {'0'..'9'}: ord(c) - ord('0')
+            elif c in {'a'..'z'}: ord(c) - ord('a') + 10
+            elif c in {'A'..'Z'}: ord(c) - ord('A') + 10
+            else: raise newException(ValueError, "invalid digit")
+        if digit >= base:
+            raise newException(ValueError, "invalid digit")
+        value = value * base + digit
+    sign * value
+
+proc number(value: Value, name: string): float =
+    case value.kind
+    of vkInt: float(value.intValue)
+    of vkFloat: value.floatValue
+    of vkBool: (if value.boolValue: 1.0 else: 0.0)
+    else: fail("TypeError", name & "() argument must be a number, not '" &
+               typeName(value) & "'")
+
+# ---- registration -----------------------------------------------------------
+
+proc register*(registry: var BuiltinRegistry, name: string, fn: BuiltinFn) =
+    registry.functions[name] = fn
+
+proc newBuiltinRegistry*(): BuiltinRegistry =
+    result = BuiltinRegistry(functions: initTable[string, BuiltinFn]())
+
+    result.register("print", proc(api: RootRef, arguments: seq[Value],
+                                  keywords: seq[tuple[name: string, value: Value]]): Value =
+        var separator = " "
+        var ending = "\n"
+        for keyword in keywords:
+            if keyword.name == "sep":
+                separator = valueToString(keyword.value)
+            elif keyword.name == "end":
+                ending = valueToString(keyword.value)
+            else:
+                fail("TypeError", "print() got an unexpected keyword argument '" &
+                     keyword.name & "'")
+        var text = ""
+        for index, argument in arguments:
+            if index > 0:
+                text.add(separator)
+            text.add(valueToString(argument))
+        text.add(ending)
+        stdout.write(text)
+        return noneValue())
+
+    result.register("write", proc(api: RootRef, arguments: seq[Value],
+                                  keywords: seq[tuple[name: string, value: Value]]): Value =
+        var separator = " "
+        var ending = "\n"
+        for keyword in keywords:
+            if keyword.name == "sep":
+                separator = valueToString(keyword.value)
+            elif keyword.name == "end":
+                ending = valueToString(keyword.value)
+            else:
+                fail("TypeError", "write() got an unexpected keyword argument '" &
+                     keyword.name & "'")
+        var text = ""
+        for index, argument in arguments:
+            if index > 0:
+                text.add(separator)
+            text.add(valueToString(argument))
+        text.add(ending)
+        stdout.write(text)
+        return noneValue())
+
+    result.register("len", proc(api: RootRef, arguments: seq[Value],
+                                keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("len", keywords)
+        expectCount("len", arguments, 1, 1)
+        case arguments[0].kind
+        of vkString: return intValue(arguments[0].stringValue.len)
+        of vkList: return intValue(arguments[0].listValue.len)
+        of vkDict: return intValue(arguments[0].dictValue.len)
+        of vkTuple: return intValue(arguments[0].tupleValue.len)
+        of vkSet: return intValue(arguments[0].setValue.len)
+        else: fail("TypeError", "object of type '" & typeName(arguments[0]) &
+                   "' has no len()"))
+
+    result.register("str", proc(api: RootRef, arguments: seq[Value],
+                                keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("str", keywords)
+        expectCount("str", arguments, 0, 1)
+        if arguments.len == 0:
+            return stringValue("")
+        return stringValue(valueToString(arguments[0]))) 
+
+    result.register("repr", proc(api: RootRef, arguments: seq[Value],
+                                 keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("repr", keywords)
+        expectCount("repr", arguments, 1, 1)
+        return stringValue(repr(arguments[0]))
+    )
+
+    result.register("int", proc(api: RootRef, arguments: seq[Value],
+                                keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("int", keywords)
+        expectCount("int", arguments, 0, 2)
+        if arguments.len == 0:
+            return intValue(0)
+        var base = 10
+        if arguments.len == 2:
+            base = asInt(arguments[1], "int() base")
+        case arguments[0].kind
+        of vkInt:
+            return arguments[0]
+        of vkBool:
+            return intValue(if arguments[0].boolValue: 1 else: 0)
+        of vkFloat:
+            return intValue(int(arguments[0].floatValue))
+        of vkString:
+            let text = arguments[0].stringValue.strip()
+            try:
+                if base == 10:
+                    return intValue(parseInt(text.replace("_", "")))
+                return intValue(parseDecimalInt(text.replace("_", ""), base))
+            except ValueError:
+                fail("ValueError", "invalid literal for int(): '" & text & "'")
+        else:
+            fail("TypeError", "int() argument must be a string or a number, not '" &
+                 typeName(arguments[0]) & "'")
+
+    )
+
+    result.register("float", proc(api: RootRef, arguments: seq[Value],
+                                  keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("float", keywords)
+        expectCount("float", arguments, 0, 1)
+        if arguments.len == 0:
+            return floatValue(0.0)
+        case arguments[0].kind
+        of vkFloat:
+            return arguments[0]
+        of vkInt:
+            return floatValue(float(arguments[0].intValue))
+        of vkBool:
+            return floatValue(if arguments[0].boolValue: 1.0 else: 0.0)
+        of vkString:
+            try:
+                return floatValue(parseFloat(arguments[0].stringValue.strip()))
+            except ValueError:
+                fail("ValueError", "could not convert string to float: '" &
+                     arguments[0].stringValue & "'")
+        else:
+            fail("TypeError", "float() argument must be a string or a number, not '" &
+                 typeName(arguments[0]) & "'")
+    )
+
+
+    result.register("bool", proc(api: RootRef, arguments: seq[Value],
+                                 keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("bool", keywords)
+        expectCount("bool", arguments, 0, 1)
+        if arguments.len == 0:
+            return boolValue(false)
+        return boolValue(truthy(arguments[0]))) 
+
+    result.register("type", proc(api: RootRef, arguments: seq[Value],
+                                 keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("type", keywords)
+        expectCount("type", arguments, 1, 1)
+        return stringValue(hooks.typeNameOf(arguments[0]))
+    )
+
+    result.register("isinstance", proc(api: RootRef, arguments: seq[Value],
+                                       keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("isinstance", keywords)
+        expectCount("isinstance", arguments, 2, 2)
+        let candidate = arguments[1]
+        if candidate.kind == vkTuple:
+            for item in candidate.tupleValue:
+                if hooks.caseOf(arguments[0], item):
+                    return boolValue(true)
+            return boolValue(false)
+        boolValue(hooks.caseOf(arguments[0], candidate)))
+
+    result.register("abs", proc(api: RootRef, arguments: seq[Value],
+                                keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("abs", keywords)
+        expectCount("abs", arguments, 1, 1)
+        case arguments[0].kind
+        of vkInt: intValue(abs(arguments[0].intValue))
+        of vkFloat: floatValue(abs(arguments[0].floatValue))
+        of vkBool: intValue(if arguments[0].boolValue: 1 else: 0)
+        else: fail("TypeError", "bad operand type for abs(): '" &
+                   typeName(arguments[0]) & "'"))
+
+    result.register("round", proc(api: RootRef, arguments: seq[Value],
+                                  keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("round", keywords)
+        expectCount("round", arguments, 1, 2)
+        var digits = 0
+        if arguments.len == 2:
+            digits = asInt(arguments[1], "ndigits")
+        let value = number(arguments[0], "round")
+        let factor = pow(10.0, float(digits))
+        let scaled = round(if digits == 0: value else: value * factor) /
+                     (if digits == 0: 1.0 else: factor)
+        if digits <= 0 and arguments[0].kind == vkInt:
+            return intValue(int(scaled))
+        return floatValue(scaled))
+
+    result.register("min", proc(api: RootRef, arguments: seq[Value],
+                                keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("min", keywords)
+        if arguments.len == 0:
+            fail("TypeError", "min() expected at least 1 argument, got 0")
+        let items =
+            if arguments.len == 1: hooks.makeIterator(arguments[0])
+            else: hooks.makeIterator(tupleValue(arguments))
+        if items.len == 0:
+            fail("ValueError", "min() arg is an empty sequence")
+        var best = items[0]
+        for index in 1 ..< items.len:
+            if lessThan(items[index], best):
+                best = items[index]
+        best)
+
+    result.register("max", proc(api: RootRef, arguments: seq[Value],
+                                keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("max", keywords)
+        if arguments.len == 0:
+            fail("TypeError", "max() expected at least 1 argument, got 0")
+        let items =
+            if arguments.len == 1: hooks.makeIterator(arguments[0])
+            else: hooks.makeIterator(tupleValue(arguments))
+        if items.len == 0:
+            fail("ValueError", "max() arg is an empty sequence")
+        var best = items[0]
+        for index in 1 ..< items.len:
+            if lessThan(best, items[index]):
+                best = items[index]
+        best)
+
+    result.register("sum", proc(api: RootRef, arguments: seq[Value],
+                                keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("sum", keywords)
+        expectCount("sum", arguments, 1, 2)
+        let items = hooks.makeIterator(arguments[0])
+        var total: Value
+        if arguments.len == 2:
+            total = arguments[1]
+            if total.kind notin {vkInt, vkFloat}:
+                fail("TypeError", "sum() start value must be a number")
+        else:
+            total = intValue(0)
+        for item in items:
+            if item.kind notin {vkInt, vkFloat, vkBool}:
+                fail("TypeError", "unsupported operand type(s) for +: 'int' and '" &
+                     typeName(item) & "'")
+            let value = if item.kind == vkBool: intValue(if item.boolValue: 1 else: 0) else: item
+            if total.kind == vkInt and value.kind == vkInt:
+                total = intValue(total.intValue + value.intValue)
+            else:
+                total = floatValue(number(total, "sum") + number(value, "sum"))
+        total)
+
+    result.register("sorted", proc(api: RootRef, arguments: seq[Value],
+                                   keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectCount("sorted", arguments, 1, 1)
+        var items = hooks.makeIterator(arguments[0])
+        var reverse = false
+        for keyword in keywords:
+            if keyword.name == "reverse":
+                reverse = truthy(keyword.value)
+            elif keyword.name != "key":
+                fail("TypeError", "sorted() got an unexpected keyword argument '" &
+                     keyword.name & "'")
+        sortValues(items, reverse)
+        listValue(items))
+
+    result.register("enumerate", proc(api: RootRef, arguments: seq[Value],
+                                      keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("enumerate", keywords)
+        expectCount("enumerate", arguments, 1, 2)
+        let items = hooks.makeIterator(arguments[0])
+        var start = 0
+        if arguments.len == 2:
+            start = asInt(arguments[1], "enumerate() start")
+        var pairs: seq[Value] = @[]
+        for index, item in items:
+            pairs.add(tupleValue(@[intValue(start + index), item]))
+        listValue(pairs))
+
+    result.register("zip", proc(api: RootRef, arguments: seq[Value],
+                                keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("zip", keywords)
+        if arguments.len == 0:
+            return listValue(@[])
+        var sequences: seq[seq[Value]] = @[]
+        for argument in arguments:
+            sequences.add(hooks.makeIterator(argument))
+        var length = sequences[0].len
+        for sequence in sequences:
+            length = min(length, sequence.len)
+        var rows: seq[Value] = @[]
+        for index in 0 ..< length:
+            var row: seq[Value] = @[]
+            for sequence in sequences:
+                row.add(sequence[index])
+            rows.add(tupleValue(row))
+        listValue(rows))
+
+    result.register("any", proc(api: RootRef, arguments: seq[Value],
+                                keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("any", keywords)
+        expectCount("any", arguments, 1, 1)
+        for item in hooks.makeIterator(arguments[0]):
+            if truthy(item):
+                return boolValue(true)
+        boolValue(false))
+
+    result.register("all", proc(api: RootRef, arguments: seq[Value],
+                                keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("all", keywords)
+        expectCount("all", arguments, 1, 1)
+        for item in hooks.makeIterator(arguments[0]):
+            if not truthy(item):
+                return boolValue(false)
+        boolValue(true))
+
+    result.register("reversed", proc(api: RootRef, arguments: seq[Value],
+                                     keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("reversed", keywords)
+        expectCount("reversed", arguments, 1, 1)
+        var items = hooks.makeIterator(arguments[0])
+        algorithm.reverse(items)
+        listValue(items))
+
+    result.register("list", proc(api: RootRef, arguments: seq[Value],
+                                 keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("list", keywords)
+        expectCount("list", arguments, 0, 1)
+        if arguments.len == 0:
+            return listValue(@[])
+        listValue(hooks.makeIterator(arguments[0])))
+
+    result.register("tuple", proc(api: RootRef, arguments: seq[Value],
+                                  keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("tuple", keywords)
+        expectCount("tuple", arguments, 0, 1)
+        if arguments.len == 0:
+            return tupleValue(@[])
+        tupleValue(hooks.makeIterator(arguments[0])))
+
+    result.register("set", proc(api: RootRef, arguments: seq[Value],
+                                keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("set", keywords)
+        expectCount("set", arguments, 0, 1)
+        if arguments.len == 0:
+            return setValue(@[])
+        setValue(uniqueValues(hooks.makeIterator(arguments[0]))))
+
+    result.register("range", proc(api: RootRef, arguments: seq[Value],
+                                  keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("range", keywords)
+        expectCount("range", arguments, 1, 3)
+        var start = 0
+        var stop = 0
+        var step = 1
+        if arguments.len == 1:
+            stop = asInt(arguments[0], "range() argument")
+        else:
+            start = asInt(arguments[0], "range() argument")
+            stop = asInt(arguments[1], "range() argument")
+            if arguments.len == 3:
+                step = asInt(arguments[2], "range() step")
+        if step == 0:
+            fail("ValueError", "range() arg 3 must not be zero")
+        var items: seq[Value] = @[]
+        var current = start
+        while (step > 0 and current < stop) or (step < 0 and current > stop):
+            items.add(intValue(current))
+            current += step
+        listValue(items))
+
+    result.register("id", proc(api: RootRef, arguments: seq[Value],
+                               keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("id", keywords)
+        expectCount("id", arguments, 1, 1)
+        let value = arguments[0]
+        let identity = case value.kind
+            of vkList: cast[pointer](value.listValue[0].unsafeAddr)
+            of vkDict: cast[pointer](value.dictValue.unsafeAddr)
+            of vkSet: cast[pointer](value.setValue[0].unsafeAddr)
+            of vkTuple: cast[pointer](value.tupleValue[0].unsafeAddr)
+            of vkInstance: cast[pointer](value.instanceValue)
+            of vkClass: cast[pointer](value.classValue)
+            of vkFunction: cast[pointer](value.functionValue)
+            of vkModule: cast[pointer](value.moduleValue)
+            else: nil
+        if identity == nil:
+            fail("TypeError", "id() is only defined for reference values, not '" &
+                 typeName(value) & "'")
+        intValue(int(cast[uint](identity) and 0x7fffffff'u)))
+
+    result.register("callable", proc(api: RootRef, arguments: seq[Value],
+                                     keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("callable", keywords)
+        expectCount("callable", arguments, 1, 1)
+        return boolValue(arguments[0].kind in {vkFunction, vkNative, vkBoundMethod, vkClass})
+    )
+
+    result.register("hash", proc(api: RootRef, arguments: seq[Value],
+                                 keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("hash", keywords)
+        expectCount("hash", arguments, 1, 1)
+        if not isHashable(arguments[0]):
+            fail("TypeError", "unhashable type: '" & typeName(arguments[0]) & "'")
+        return intValue(int(hash(hashKey(arguments[0]))))
+    )
+
+
+    result.register("getattr", proc(api: RootRef, arguments: seq[Value],
+                                    keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("getattr", keywords)
+        expectCount("getattr", arguments, 2, 3)
+        let name = asString(arguments[1], "getattr() name")
+        try:
+            return hooks.attributeOf(arguments[0], name)
+        except CatchableError:
+            if arguments.len == 3:
+                return arguments[2]
+            raise
+    )
+
+    result.register("hasattr", proc(api: RootRef, arguments: seq[Value],
+                                    keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("hasattr", keywords)
+        expectCount("hasattr", arguments, 2, 2)
+        try:
+            discard hooks.attributeOf(arguments[0], asString(arguments[1], "hasattr() name"))
+            boolValue(true)
+        except CatchableError:
+            boolValue(false))
+
+    result.register("setattr", proc(api: RootRef, arguments: seq[Value],
+                                    keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("setattr", keywords)
+        expectCount("setattr", arguments, 3, 3)
+        hooks.setAttributeOf(arguments[0], asString(arguments[1], "setattr() name"),
+                           arguments[2])
+        return noneValue())
+
+# ---- registry view ----------------------------------------------------------
+
+proc names*(registry: BuiltinRegistry): seq[string] =
+    for name in registry.functions.keys:
+        result.add(name)
+
+proc contains*(registry: BuiltinRegistry, name: string): bool =
+    name in registry.functions
+
+proc get*(registry: BuiltinRegistry, name: string): BuiltinFn =
+    if name notin registry.functions:
+        return nil
+    registry.functions[name]

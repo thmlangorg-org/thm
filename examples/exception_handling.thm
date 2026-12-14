@@ -1,7 +1,7 @@
 try do {
     raise ValueError("bad value")
 } except ValueError as e do {
-    write("caught:", e)
+    write("caught:", e.msg)
 } finally do {
     write("finally")
 }

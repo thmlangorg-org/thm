@@ -1,1 +1,2 @@
-write(missing_name)
+
+raise ValueError("hahhaa")
