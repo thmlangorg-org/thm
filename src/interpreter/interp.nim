@@ -23,11 +23,12 @@ export ast
 export values
 export errors
 
-proc runFile*(path: string, modulePaths: openArray[string] = []): seq[Value] =
+proc runFile*(path: string, modulePaths: openArray[string] = [],
+              scriptArgs: openArray[string] = []): seq[Value] =
     ## Runs a `.thm` file and returns the value of each top-level statement.
     ## Parse -> semantic validation (with source text) -> execute.
     let source = readFile(path)
-    var interpreter = newInterpreter(path, modulePaths)
+    var interpreter = newInterpreter(path, modulePaths, scriptArgs)
     var lexer = newLexer(source, path)
     var parser = newParser(lexer.tokenize(), path)
     let programs = parser.parse()
@@ -35,11 +36,12 @@ proc runFile*(path: string, modulePaths: openArray[string] = []): seq[Value] =
     interpreter.interpret(programs)
 
 proc runSource*(source: string, filePath = "<string>",
-               modulePaths: openArray[string] = []): seq[Value] =
+               modulePaths: openArray[string] = [],
+               scriptArgs: openArray[string] = []): seq[Value] =
     ## Runs source text with a fresh interpreter (used by tests/examples).
     ## Uses the same parse -> semantic validation -> execute pipeline as
     ## `runFile` so both public entry points reject the same invalid programs.
-    var interpreter = newInterpreter(filePath, modulePaths)
+    var interpreter = newInterpreter(filePath, modulePaths, scriptArgs)
     var lexer = newLexer(source, filePath)
     var parser = newParser(lexer.tokenize(), filePath)
     let programs = parser.parse()

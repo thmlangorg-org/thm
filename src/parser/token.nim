@@ -22,6 +22,7 @@ type
         Integer,
         Float,
         String,
+        RawString,
         True,
         False,
         None,

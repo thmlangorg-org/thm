@@ -16,7 +16,7 @@ var documents = initTable[string, Document]()
 const keywordWords = [
     "and", "as", "async", "await", "break", "case", "class", "continue",
     "default", "do", "elif", "else", "except", "false", "finally", "for",
-    "from", "func", "fun", "global", "if", "import", "in", "is", "lambda", "none",
+    "from", "func", "global", "if", "import", "in", "is", "lambda", "none",
     "nonlocal", "not", "or", "pass", "raise", "return", "static", "staticfunc", "super",
     "switch", "true", "try", "typedef", "while", "yield",
     "এবং", "অন্যথায়", "অবশেষ", "আনয়ন", "উত্থাপন", "কর", "করো",
@@ -25,7 +25,8 @@ const keywordWords = [
     "ধরন", "ধরা", "না", "নহলে", "প্রয়োগ", "প্রচলিত", "ফাংশন", "ফেরত",
     "ফিরত", "বৈশ্বিক", "ভাঙ", "ভাঙা", "মধ্যে", "মধ্যেনয়", "মিথ্যা",
     "হয়", "হয়না", "অপেক্ষা", "অপেক্ষিত", "সমকালীন", "ল্যাম্বডা",
-    "টাইপ", "স্থির"
+    "টাইপ", "স্থির", "সুইচ", "নির্বাচন", "কেস", "ক্ষেত্র", "ডিফল্ট",
+    "পূর্বনির্ধারিত"
 ]
 
 const builtinWords = [
@@ -85,7 +86,11 @@ proc readMessage(): Option[JsonNode] =
         bytesRead += count
     if bytesRead != contentLength:
         return none(JsonNode)
-    some(parseJson(payload))
+    try:
+        some(parseJson(payload))
+    except JsonParsingError as error:
+        stderr.writeLine("thmlsp: malformed JSON-RPC payload: " & error.msg)
+        some(newJNull())
 
 proc lineBounds(source: string, lineNo: int): tuple[first, last: int] =
     var currentLine = 0
@@ -369,7 +374,8 @@ proc isDeclaration(tokens: seq[Token], index: int): tuple[yes: bool, kind: int] 
             inc cursor
     (false, 13)
 
-proc completionItems(tokens: seq[Token] = @[]): JsonNode =
+proc completionItems(source: string, tokens: seq[Token],
+                    position: JsonNode): JsonNode =
     result = newJArray()
     for word in keywordWords:
         result.add(%*{"label": word, "kind": 14})
@@ -379,7 +385,9 @@ proc completionItems(tokens: seq[Token] = @[]): JsonNode =
     var known = keywordWords.toSeq
     for word in builtinWords:
         known.add(word)
+    let cursor = positionOffset(source, position)
     for index, token in tokens:
+        if tokenStartOffset(source, token) >= cursor: break
         if token.kind == Identifier and token.value notin known:
             let declaration = isDeclaration(tokens, index)
             if declaration.yes:
@@ -434,6 +442,8 @@ proc documentSymbols(source: string, tokens: seq[Token]): JsonNode =
                 "selectionRange": tokenRange(source, token)})
 
 proc handleRequest(message: JsonNode) =
+    if message.kind != JObject:
+        return
     let methodName = asString(message, "method")
     let hasId = message.kind == JObject and message.hasKey("id")
     let id = if hasId: message["id"] else: newJNull()
@@ -467,8 +477,17 @@ proc handleRequest(message: JsonNode) =
         let uri = asString(document, "uri")
         if documents.hasKey(uri) and params.hasKey("contentChanges") and
                 params["contentChanges"].len > 0:
+            let oldVersion = documents[uri].version
+            let newVersion = asInt(document, "version", oldVersion)
+            # We advertise Full synchronization; range-based edits are invalid
+            # for this mode and must not silently replace the whole buffer.
+            if newVersion <= oldVersion or
+                    params["contentChanges"][^1].kind != JObject or
+                    not params["contentChanges"][^1].hasKey("text") or
+                    params["contentChanges"][^1].hasKey("range"):
+                return
             documents[uri] = Document(text: asString(params["contentChanges"][^1], "text"),
-                                      version: asInt(document, "version"))
+                                      version: newVersion)
             publishDiagnostics(uri)
     of "textDocument/didClose":
         let uri = asString(params["textDocument"], "uri")
@@ -477,10 +496,13 @@ proc handleRequest(message: JsonNode) =
             "params": {"uri": uri, "diagnostics": newJArray()}})
     of "textDocument/completion":
         let uri = asString(params["textDocument"], "uri")
-        let tokens = if documents.hasKey(uri):
-            tokenizeForFeatures(documents[uri].text, uri)
-            else: @[]
-        respond(id, %*{"isIncomplete": false, "items": completionItems(tokens)})
+        if not documents.hasKey(uri):
+            respond(id, %*{"isIncomplete": false, "items": newJArray()})
+        else:
+            let source = documents[uri].text
+            let tokens = tokenizeForFeatures(source, uri)
+            respond(id, %*{"isIncomplete": false,
+                           "items": completionItems(source, tokens, params["position"])})
     of "textDocument/hover", "textDocument/definition", "textDocument/references",
        "textDocument/signatureHelp",
        "textDocument/documentSymbol":
@@ -540,5 +562,12 @@ when isMainModule:
             handleRequest(message)
         except CatchableError as error:
             stderr.writeLine("thmlsp: " & error.msg)
+            if message.kind == JObject and message.hasKey("id"):
+                respondError(message["id"], -32603, "Internal error")
+        except Defect as error:
+            # A malformed or temporarily incomplete editor buffer must not
+            # take down the language server process. Keep serving subsequent
+            # requests and leave the failure visible in the server log.
+            stderr.writeLine("thmlsp: recovered from internal defect: " & error.msg)
             if message.kind == JObject and message.hasKey("id"):
                 respondError(message["id"], -32603, "Internal error")

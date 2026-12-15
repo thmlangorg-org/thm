@@ -36,6 +36,20 @@ y
 """)
         check results[^1].intValue == 3
 
+    test "Bangla switch accepts do and direct case bodies":
+        let results = runSource("""
+নির্বাচন (১০) do {
+    ক্ষেত্র ৫:
+        value = 5
+        break
+    ডিফল্ট: do {
+        value = 0
+    }
+}
+value
+""")
+        check results[^1].intValue == 0
+
     test "matching case falls through until break":
         let results = runSource("""
 value = 0

@@ -44,7 +44,7 @@ proc checkExpression(context: Context, expr: Expr) =
     case nodeKind(expr)
     of "StringExpr", "IntegerExpr", "FloatExpr", "BoolExpr", "NoneExpr",
        "IdentifierExpr", "PassExpr", "BreakExpr", "ContinueExpr", "ImportExpr",
-       "TypeDefExpr", "TargetExpr":
+       "TypeDefExpr":
         case nodeKind(expr)
         of "BreakExpr":
             if context.loopDepth == 0 and context.switchDepth == 0:
@@ -54,6 +54,11 @@ proc checkExpression(context: Context, expr: Expr) =
                 fail(context, "'continue' not properly in loop", expr.sourceLoc)
         else:
             discard
+    of "TargetExpr":
+        let target = TargetExpr(expr)
+        for element in target.elements:
+            checkExpression(context, element)
+        checkExpression(context, target.rest)
     of "RaiseExpr":
         let raised = RaiseExpr(expr)
         if raised.argument != nil:
@@ -93,6 +98,9 @@ proc checkExpression(context: Context, expr: Expr) =
         let lambda = LambdaExpr(expr)
         var nested = context
         inc nested.functionDepth
+        nested.loopDepth = 0
+        nested.switchDepth = 0
+        nested.asyncDepth = 0
         for parameter in lambda.parameters:
             if parameter.defaultValue != nil:
                 checkExpression(nested, Expr(parameter.defaultValue))
@@ -232,7 +240,8 @@ proc checkExpression(context: Context, expr: Expr) =
             if clause.condition != nil:
                 checkExpression(context, clause.condition)
     else:
-        discard
+        fail(context, "semantic validator does not support AST node kind '" &
+             nodeKind(expr) & "'", expr.sourceLoc)
 
 proc validate*(programs: Programs, filePath: string, source = "") =
     ## Raises `NoStackError` (SyntaxError) for the first invalid construct.

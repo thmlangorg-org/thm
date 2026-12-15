@@ -37,7 +37,6 @@ export semantic
 export environment
 
 
-import ../modules/register
 
 var controlCRequested = false
 
@@ -59,13 +58,11 @@ type
         loader*: ModuleLoader
         ## cache: absolute module path -> module value
         modules*: Table[string, Value]
+        scriptArgs*: seq[string]
         ## Modules implemented directly by the Nim backend.
         builtinModules*: Table[string, Value]
         ## modules currently being executed (circular import detection)
         loading*: seq[string]
-        ## Explicit module states are useful to prevent a half-built namespace
-        ## from being returned during recursive imports.
-        moduleStates*: Table[string, int]
         frames: seq[StackFrame]
         currentFunction: FunctionObj
         sourceStack: seq[string]
@@ -261,7 +258,8 @@ proc installBuiltins(self: Interpreter)
 proc valueIsInstance*(self: Interpreter, value: Value, candidate: Value): bool
 proc assignAttribute*(self: Interpreter, objectValue: Value, name: string, newValue: Value, location: SourceLocation)
 
-proc newInterpreter*(filePath = "", moduleSearchPaths: openArray[string] = []): Interpreter =
+proc newInterpreter*(filePath = "", moduleSearchPaths: openArray[string] = [],
+                     scriptArgs: openArray[string] = []): Interpreter =
     var loader = newModuleLoader(@["."])
     if filePath.len > 0:
         loader.addSearchPath(parentDir(absolutePath(filePath)))
@@ -274,14 +272,18 @@ proc newInterpreter*(filePath = "", moduleSearchPaths: openArray[string] = []): 
         environment: nil,
         loader: loader,
         modules: initTable[string, Value](),
+        scriptArgs: @[],
         builtinModules: initTable[string, Value](),
         loading: @[],
-        moduleStates: initTable[string, int](),
         frames: @[],
         callDepth: 0,
         installedBuiltins: @[],
         currentClass: noneValue()
     )
+    if filePath.len > 0:
+        result.scriptArgs.add(filePath)
+    for argument in scriptArgs:
+        result.scriptArgs.add(argument)
     result.environment = result.globals
     result.sourceStack.add(sourceOf(filePath))
     result.installBuiltins()
@@ -400,6 +402,12 @@ proc installBuiltins(self: Interpreter) =
         self.globals.define(name, value)
     for name in builtinModule.builtinModuleNames():
         self.builtinModules[name] = builtinModule.createBuiltinModule(name)
+    if "sys" in self.builtinModules:
+        var sysModule = self.builtinModules["sys"]
+        var argv: seq[Value] = @[]
+        for argument in self.scriptArgs:
+            argv.add(stringValue(argument))
+        sysModule.moduleValue.namespace["argv"] = listValue(argv)
     self.globals.define("true", boolValue(true))
     self.globals.define("false", boolValue(false))
     self.globals.define("none", noneValue())
@@ -555,7 +563,37 @@ proc floorDivInt(a, b: int): int =
     q
 
 proc modInt(a, b: int): int =
-    result = a - floorDivInt(a, b) * b
+    if a == low(int) and b == -1: return 0
+    result = a mod b
+    if result != 0 and ((result < 0) != (b < 0)):
+        result += b
+
+proc checkedAdd(self: Interpreter, a, b: int,
+                location: SourceLocation): int =
+    if (b > 0 and a > high(int) - b) or (b < 0 and a < low(int) - b):
+        self.normalizeError("OverflowError", "integer addition overflow", location)
+    a + b
+
+proc checkedSub(self: Interpreter, a, b: int,
+                location: SourceLocation): int =
+    if (b < 0 and a > high(int) + b) or (b > 0 and a < low(int) + b):
+        self.normalizeError("OverflowError", "integer subtraction overflow", location)
+    a - b
+
+proc checkedMul(self: Interpreter, a, b: int,
+                location: SourceLocation): int =
+    if a == 0 or b == 0: return 0
+    if (a == low(int) and b == -1) or (b == low(int) and a == -1):
+        self.normalizeError("OverflowError", "integer multiplication overflow", location)
+    if a > 0:
+        if (b > 0 and a > high(int) div b) or
+                (b < 0 and b < low(int) div a):
+            self.normalizeError("OverflowError", "integer multiplication overflow", location)
+    else:
+        if (b > 0 and a < low(int) div b) or
+                (b < 0 and a < high(int) div b):
+            self.normalizeError("OverflowError", "integer multiplication overflow", location)
+    a * b
 
 # ---- equality / comparison --------------------------------------------------
 
@@ -586,6 +624,31 @@ proc evaluateComparison(self: Interpreter, operatorKind: TokenKind,
         return not sameIdentity(leftValue, rightValue)
     of Lt, LtEq, Gt, GtEq:
         if isNumber(leftValue) and isNumber(rightValue):
+            if leftValue.kind == vkInt and rightValue.kind == vkInt:
+                case operatorKind
+                of Lt: return leftValue.intValue < rightValue.intValue
+                of LtEq: return leftValue.intValue <= rightValue.intValue
+                of Gt: return leftValue.intValue > rightValue.intValue
+                of GtEq: return leftValue.intValue >= rightValue.intValue
+                else: return false
+            if leftValue.kind == vkInt and rightValue.kind == vkFloat:
+                let comparison = compareIntFloat(leftValue.intValue, rightValue.floatValue)
+                if comparison == 2: return false
+                case operatorKind
+                of Lt: return comparison < 0
+                of LtEq: return comparison <= 0
+                of Gt: return comparison > 0
+                of GtEq: return comparison >= 0
+                else: return false
+            if leftValue.kind == vkFloat and rightValue.kind == vkInt:
+                let comparison = compareIntFloat(rightValue.intValue, leftValue.floatValue)
+                if comparison == 2: return false
+                case operatorKind
+                of Lt: return comparison > 0
+                of LtEq: return comparison >= 0
+                of Gt: return comparison < 0
+                of GtEq: return comparison <= 0
+                else: return false
             let left = asFloat(leftValue)
             let right = asFloat(rightValue)
             case operatorKind
@@ -674,16 +737,16 @@ proc evalBinary(self: Interpreter, operatorKind: TokenKind, leftValue,
         let bothInt = leftValue.kind == vkInt and rightValue.kind == vkInt
         case operatorKind
         of Add:
-            if bothInt: return intValue(leftValue.intValue +
-                    rightValue.intValue)
+            if bothInt: return intValue(self.checkedAdd(leftValue.intValue,
+                    rightValue.intValue, location))
             return floatValue(asFloat(leftValue) + asFloat(rightValue))
         of Sub:
-            if bothInt: return intValue(leftValue.intValue -
-                    rightValue.intValue)
+            if bothInt: return intValue(self.checkedSub(leftValue.intValue,
+                    rightValue.intValue, location))
             return floatValue(asFloat(leftValue) - asFloat(rightValue))
         of Mul:
-            if bothInt: return intValue(leftValue.intValue *
-                    rightValue.intValue)
+            if bothInt: return intValue(self.checkedMul(leftValue.intValue,
+                    rightValue.intValue, location))
             return floatValue(asFloat(leftValue) * asFloat(rightValue))
         of Div:
             if asFloat(rightValue) == 0.0:
@@ -694,6 +757,8 @@ proc evalBinary(self: Interpreter, operatorKind: TokenKind, leftValue,
                 self.normalizeError("ZeroDivisionError", "integer division or modulo by zero",
                                     location)
             if bothInt:
+                if leftValue.intValue == low(int) and rightValue.intValue == -1:
+                    self.normalizeError("OverflowError", "integer division overflow", location)
                 return intValue(floorDivInt(leftValue.intValue,
                         rightValue.intValue))
             return floatValue(floor(asFloat(leftValue) / asFloat(rightValue)))
@@ -713,9 +778,10 @@ proc evalBinary(self: Interpreter, operatorKind: TokenKind, leftValue,
                 var exponent = rightValue.intValue
                 while exponent > 0:
                     if (exponent and 1) == 1:
-                        powerResult *= base
-                    base *= base
+                        powerResult = self.checkedMul(powerResult, base, location)
                     exponent = exponent shr 1
+                    if exponent > 0:
+                        base = self.checkedMul(base, base, location)
                 return intValue(powerResult)
             return floatValue(pow(asFloat(leftValue), asFloat(rightValue)))
         of BitwiseAnd, BitwiseOr, BitwiseXor, ShiftLeft, ShiftRight:
@@ -1899,7 +1965,10 @@ proc evalUnary(self: Interpreter, operatorKind: TokenKind, operand: Value,
         operand
     of Sub:
         case operand.kind
-        of vkInt: intValue(-operand.intValue)
+        of vkInt:
+            if operand.intValue == low(int):
+                self.normalizeError("OverflowError", "integer negation overflow", location)
+            intValue(-operand.intValue)
         of vkFloat: floatValue(-operand.floatValue)
         else:
             self.normalizeError("TypeError", "bad operand type for unary -: '" &
@@ -2038,6 +2107,46 @@ method visitAssignmentExpr*(self: Interpreter, expr: AssignmentExpr): Value =
         let operatorKind = binaryOperatorFor(expr.operatorKind.kind)
         let targetExpr = if expr.target != nil: expr.target
                          else: ExprDef(IdentifierExpr(name: expr.name))
+        if targetExpr of IndexExpr:
+            let indexExpr = IndexExpr(targetExpr)
+            let objectValue = indexExpr.objectExpr.accept(self)
+            let indexValue = indexExpr.index.accept(self)
+            let current = self.evaluateIndex(indexExpr, objectValue, indexValue, location)
+            let right = expr.value.accept(self)
+            let computed = self.evalBinary(operatorKind, current, right, location)
+            if expr.typeName.len > 0 and not self.annotationMatches(computed, expr.typeName):
+                self.normalizeError("TypeError", "assignment " &
+                    self.typeMismatchDetail(computed, expr.typeName), location)
+            case objectValue.kind
+            of vkList:
+                if indexValue.kind != vkInt:
+                    self.normalizeError("TypeError", "list indices must be integers, not " &
+                                        typeName(indexValue), location)
+                let position = normalizedIndex(indexValue.intValue,
+                                               objectValue.listValue.len, "list")
+                objectValue.listValue[position] = computed
+            of vkDict:
+                if not isHashable(indexValue):
+                    self.normalizeError("TypeError", "unhashable type: '" &
+                                        typeName(indexValue) & "'", location)
+                let encoded = hashKey(indexValue)
+                objectValue.dictValue[encoded] = computed
+                objectValue.dictData.originals[encoded] = indexValue
+            else:
+                self.normalizeError("TypeError", "'" & typeName(objectValue) &
+                                    "' object does not support item assignment", location)
+            return computed
+        if targetExpr of AttributeExpr:
+            let attributeExpr = AttributeExpr(targetExpr)
+            let objectValue = attributeExpr.objectExpr.accept(self)
+            let current = self.getAttribute(objectValue, attributeExpr.attribute, location)
+            let right = expr.value.accept(self)
+            let computed = self.evalBinary(operatorKind, current, right, location)
+            if expr.typeName.len > 0 and not self.annotationMatches(computed, expr.typeName):
+                self.normalizeError("TypeError", "assignment " &
+                    self.typeMismatchDetail(computed, expr.typeName), location)
+            self.assignAttribute(objectValue, attributeExpr.attribute, computed, location)
+            return computed
         let current = Expr(targetExpr).accept(self)
         let right = expr.value.accept(self)
         let computed = self.evalBinary(operatorKind, current, right, location)
@@ -3211,16 +3320,13 @@ proc loadModule(self: Interpreter, path: string, moduleName: string,
                            namespace: initTable[string, Value]())
     let moduleValue = moduleValue(module)
     self.loading.add(path)
-    self.moduleStates[path] = 1
     self.environment = moduleEnvironment
     self.filePath = path
     try:
         discard self.executeSource(programs.statements, source)
         self.modules[path] = moduleValue
-        self.moduleStates[path] = 2
     except CatchableError as error:
         self.modules.del(path)
-        self.moduleStates[path] = 3
         raise error
     finally:
         if self.loading.len > 0 and self.loading[^1] == path:

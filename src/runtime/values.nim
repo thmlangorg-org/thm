@@ -11,12 +11,24 @@
 
 import std/tables
 import std/strutils
+import std/math
+import std/sets
 import ../parser/ast
 
 var callReprHook*: proc(value: Value): string = nil
 
-proc intToFloat(value: Value): float =
-    if value.kind == vkInt: float(value.intValue) else: value.floatValue
+proc compareIntFloat*(integer: int, real: float): int =
+    ## Exact ordering without first rounding the integer to binary64.
+    if real.isNaN: return 2
+    if real == Inf: return -1
+    if real == NegInf: return 1
+    if real >= float(high(int)): return -1
+    if real < float(low(int)): return 1
+    let whole = int(real)
+    if integer < whole: return -1
+    if integer > whole: return 1
+    if real == float(whole): return 0
+    if real > 0: -1 else: 1
 
 proc typeName*(value: Value): string =
     case value.kind
@@ -180,18 +192,55 @@ proc repr*(value: Value): string =
     reprImpl(value, seen)
 
 proc valueToString*(value: Value): string =
-    ## `str(value)`: strings are returned unquoted, everything else is `repr`.
-    if value.kind == vkString: value.stringValue
-    elif value.kind == vkNone: "none"
-    else: repr(value)
+    ## `str(value)`: strings are returned unquoted, numbers use Bangla digits,
+    ## and other values use their regular representation.
+    if value.kind == vkString: return value.stringValue
+    if value.kind == vkNone: return "none"
+    if value.kind == vkInt or value.kind == vkFloat:
+        let ascii = if value.kind == vkInt: $value.intValue
+                    else: floatRepr(value.floatValue)
+        const banglaDigits = ["০", "১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯"]
+        for ch in ascii:
+            if ch in {'0'..'9'}:
+                result.add(banglaDigits[ord(ch) - ord('0')])
+            else:
+                result.add(ch)
+        return
+    repr(value)
 
-proc valuesEqual*(leftValue, rightValue: Value): bool =
+proc containerIdentity(value: Value): uint =
+    case value.kind
+    of vkList: cast[uint](value.listData)
+    of vkTuple: cast[uint](value.tupleData)
+    of vkDict: cast[uint](value.dictData)
+    of vkSet: cast[uint](value.setData)
+    else: 0'u
+
+proc valuesEqualSeen(leftValue, rightValue: Value,
+                     seen: var HashSet[string]): bool
+
+proc alreadyCompared(leftValue, rightValue: Value,
+                     seen: var HashSet[string]): bool =
+    let leftId = containerIdentity(leftValue)
+    let rightId = containerIdentity(rightValue)
+    if leftId == 0 or rightId == 0:
+        return false
+    let pair = $leftId & ":" & $rightId
+    if pair in seen:
+        return true
+    seen.incl(pair)
+    false
+
+proc valuesEqualSeen(leftValue, rightValue: Value,
+                     seen: var HashSet[string]): bool =
     ## Structural equality. Lists/tuples compare element-wise, dicts/sets by
     ## their keys, numbers compare across int/float, and instances compare by
     ## identity unless they define `__eq__` (handled by the interpreter).
     if leftValue.kind != rightValue.kind:
-        if leftValue.kind in {vkInt, vkFloat} and rightValue.kind in {vkInt, vkFloat}:
-            return intToFloat(leftValue) == intToFloat(rightValue)
+        if leftValue.kind == vkInt and rightValue.kind == vkFloat:
+            return compareIntFloat(leftValue.intValue, rightValue.floatValue) == 0
+        if leftValue.kind == vkFloat and rightValue.kind == vkInt:
+            return compareIntFloat(rightValue.intValue, leftValue.floatValue) == 0
         return false
     case leftValue.kind
     of vkInt: leftValue.intValue == rightValue.intValue
@@ -200,31 +249,34 @@ proc valuesEqual*(leftValue, rightValue: Value): bool =
     of vkBool: leftValue.boolValue == rightValue.boolValue
     of vkNone: true
     of vkList:
+        if alreadyCompared(leftValue, rightValue, seen): return true
         if leftValue.listValue.len != rightValue.listValue.len: return false
         for index in 0 ..< leftValue.listValue.len:
-            if not valuesEqual(leftValue.listValue[index], rightValue.listValue[index]):
+            if not valuesEqualSeen(leftValue.listValue[index], rightValue.listValue[index], seen):
                 return false
         true
     of vkTuple:
+        if alreadyCompared(leftValue, rightValue, seen): return true
         if leftValue.tupleValue.len != rightValue.tupleValue.len: return false
         for index in 0 ..< leftValue.tupleValue.len:
-            if not valuesEqual(leftValue.tupleValue[index],
-                    rightValue.tupleValue[index]):
+            if not valuesEqualSeen(leftValue.tupleValue[index],
+                    rightValue.tupleValue[index], seen):
                 return false
         true
     of vkDict:
+        if alreadyCompared(leftValue, rightValue, seen): return true
         if leftValue.dictValue.len != rightValue.dictValue.len: return false
         for key, leftItem in leftValue.dictValue:
             if key notin rightValue.dictValue: return false
-            if not valuesEqual(leftItem, rightValue.dictValue[
-                    key]): return false
+            if not valuesEqualSeen(leftItem, rightValue.dictValue[key], seen): return false
         true
     of vkSet:
+        if alreadyCompared(leftValue, rightValue, seen): return true
         if leftValue.setValue.len != rightValue.setValue.len: return false
         for leftItem in leftValue.setValue:
             var found = false
             for rightItem in rightValue.setValue:
-                if valuesEqual(leftItem, rightItem):
+                if valuesEqualSeen(leftItem, rightItem, seen):
                     found = true
                     break
             if not found: return false
@@ -237,6 +289,10 @@ proc valuesEqual*(leftValue, rightValue: Value): bool =
     of vkInstance: leftValue.instanceValue == rightValue.instanceValue
     of vkModule: leftValue.moduleValue == rightValue.moduleValue
     of vkGenerator: leftValue.generatorValue == rightValue.generatorValue
+
+proc valuesEqual*(leftValue, rightValue: Value): bool =
+    var seen = initHashSet[string]()
+    valuesEqualSeen(leftValue, rightValue, seen)
 
 proc sameRefs[T](left, right: T): bool =
     ## Deep structural equality for the data stored inside Value variants

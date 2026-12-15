@@ -152,6 +152,8 @@ proc expectNoKeywords(name: string,
 
 proc parseDecimalInt(text: string, base: int): int =
     ## Parses `text` in an explicit base (2..36), raising ValueError.
+    if base < 2 or base > 36:
+        raise newException(ValueError, "base must be between 2 and 36")
     var sign = 1
     var body = text
     if body.len > 0 and (body[0] == '-' or body[0] == '+'):
@@ -160,6 +162,7 @@ proc parseDecimalInt(text: string, base: int): int =
     if body.len == 0:
         raise newException(ValueError, "empty number")
     var value = 0
+    let limit = if sign < 0: low(int) else: -high(int)
     for c in body:
         let digit =
             if c in {'0'..'9'}: ord(c) - ord('0')
@@ -168,8 +171,19 @@ proc parseDecimalInt(text: string, base: int): int =
             else: raise newException(ValueError, "invalid digit")
         if digit >= base:
             raise newException(ValueError, "invalid digit")
-        value = value * base + digit
-    sign * value
+        if value < limit div base:
+            raise newException(ValueError, "integer literal is out of range")
+        value *= base
+        if value < limit + digit:
+            raise newException(ValueError, "integer literal is out of range")
+        value -= digit
+    if sign < 0: value else: -value
+
+proc checkedIntSum(left, right: int): int =
+    if (right > 0 and left > high(int) - right) or
+            (right < 0 and left < low(int) - right):
+        fail("OverflowError", "integer sum overflow")
+    left + right
 
 proc number(value: Value, name: string): float =
     case value.kind
@@ -292,7 +306,14 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         of vkBool:
             return intValue(if arguments[0].boolValue: 1 else: 0)
         of vkFloat:
-            return intValue(int(arguments[0].floatValue))
+            let value = arguments[0].floatValue
+            if value.isNaN:
+                fail("ValueError", "cannot convert float NaN to integer")
+            if classify(value) in {fcInf, fcNegInf}:
+                fail("OverflowError", "cannot convert float infinity to integer")
+            if value < float(low(int)) or value >= float(high(int)):
+                fail("OverflowError", "float is outside the integer range")
+            return intValue(int(value))
         of vkString:
             let text = arguments[0].stringValue.strip()
             try:
@@ -364,7 +385,10 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectNoKeywords("abs", keywords)
         expectCount("abs", arguments, 1, 1)
         case arguments[0].kind
-        of vkInt: intValue(abs(arguments[0].intValue))
+        of vkInt:
+            if arguments[0].intValue == low(int):
+                fail("OverflowError", "integer absolute value overflow")
+            intValue(abs(arguments[0].intValue))
         of vkFloat: floatValue(abs(arguments[0].floatValue))
         of vkBool: intValue(if arguments[0].boolValue: 1 else: 0)
         else: fail("TypeError", "bad operand type for abs(): '" &
@@ -435,7 +459,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                      typeName(item) & "'")
             let value = if item.kind == vkBool: intValue(if item.boolValue: 1 else: 0) else: item
             if total.kind == vkInt and value.kind == vkInt:
-                total = intValue(total.intValue + value.intValue)
+                total = intValue(checkedIntSum(total.intValue, value.intValue))
             else:
                 total = floatValue(number(total, "sum") + number(value, "sum"))
         total)
@@ -448,7 +472,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         for keyword in keywords:
             if keyword.name == "reverse":
                 reverse = truthy(keyword.value)
-            elif keyword.name != "key":
+            else:
                 fail("TypeError", "sorted() got an unexpected keyword argument '" &
                      keyword.name & "'")
         sortValues(items, reverse)
@@ -556,6 +580,9 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         var current = start
         while (step > 0 and current < stop) or (step < 0 and current > stop):
             items.add(intValue(current))
+            if (step > 0 and current > high(int) - step) or
+                    (step < 0 and current < low(int) - step):
+                break
             current += step
         listValue(items))
 
@@ -565,14 +592,17 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectCount("id", arguments, 1, 1)
         let value = arguments[0]
         let identity = case value.kind
-            of vkList: cast[pointer](value.listValue[0].unsafeAddr)
+            of vkList: cast[pointer](value.listData)
             of vkDict: cast[pointer](value.dictValue.unsafeAddr)
-            of vkSet: cast[pointer](value.setValue[0].unsafeAddr)
-            of vkTuple: cast[pointer](value.tupleValue[0].unsafeAddr)
+            of vkSet: cast[pointer](value.setData)
+            of vkTuple: cast[pointer](value.tupleData)
             of vkInstance: cast[pointer](value.instanceValue)
             of vkClass: cast[pointer](value.classValue)
             of vkFunction: cast[pointer](value.functionValue)
+            of vkNative: cast[pointer](value.nativeValue)
+            of vkBoundMethod: cast[pointer](value.boundValue)
             of vkModule: cast[pointer](value.moduleValue)
+            of vkGenerator: cast[pointer](value.generatorValue)
             else: nil
         if identity == nil:
             fail("TypeError", "id() is only defined for reference values, not '" &

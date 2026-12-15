@@ -719,6 +719,7 @@ proc parseCallArguments(self: var Parser): tuple[list: seq[CallArgument],
                                                  keywords: seq[tuple[name: string, value: Expr]]] =
     var seenKeyword = initTable[string, bool]()
     var seenStarStar = false
+    skipSeparators(self)
     while self.tok.kind != TokenKind.RParen and self.tok.kind != TokenKind.Eof:
         if self.tok.kind in {TokenKind.StarStar, TokenKind.Power}:
             self.advance()
@@ -749,8 +750,10 @@ proc parseCallArguments(self: var Parser): tuple[list: seq[CallArgument],
             let value = self.parseExpression()
             result.list.add(CallArgument(kind: argPositional, value: value))
             result.positional.add(value)
+        skipSeparators(self)
         if not self.match(TokenKind.Comma):
             break
+        skipSeparators(self)
 
 proc parseSubscriptSuffix(self: var Parser, target: Expr): Expr =
     ## After '[' has been consumed: index, slice `[a:b:c]`, or a tuple index.
@@ -813,6 +816,8 @@ proc parsePrimary(self: var Parser): Expr =
             expression = self.buildFString(token)
         else:
             expression = StringExpr(value: token.value)
+    of TokenKind.RawString:
+        expression = StringExpr(value: self.nextToken().value)
     of TokenKind.True:
         self.advance()
         expression = BoolExpr(value: true)
@@ -855,11 +860,13 @@ proc parsePrimary(self: var Parser): Expr =
         expression = yieldExpr
     of TokenKind.LParen:
         self.advance()
+        skipSeparators(self)
         if self.tok.kind == TokenKind.RParen:
             self.advance()
             expression = TupleExpr(elements: @[])
         else:
             let first = self.parseExpression()
+            skipSeparators(self)
             if self.tok.kind == TokenKind.For:
                 let comprehension = ComprehensionExpr(self.parseComprehension(ckGenerator, first))
                 self.expect(TokenKind.RParen,
@@ -868,9 +875,11 @@ proc parsePrimary(self: var Parser): Expr =
             elif self.tok.kind == TokenKind.Comma:
                 var elements: seq[Expr] = @[first]
                 while self.match(TokenKind.Comma):
+                    skipSeparators(self)
                     if self.tok.kind == TokenKind.RParen:
                         break
                     elements.add(self.parseExpression())
+                    skipSeparators(self)
                 self.expect(TokenKind.RParen, "Expected ')'")
                 expression = TupleExpr(elements: elements)
             else:
@@ -878,6 +887,7 @@ proc parsePrimary(self: var Parser): Expr =
                 expression = first
     of TokenKind.LBracket:
         self.advance()
+        skipSeparators(self)
         if self.tok.kind == TokenKind.RBracket:
             self.advance()
             expression = ListExpr(elements: @[])
@@ -885,14 +895,18 @@ proc parsePrimary(self: var Parser): Expr =
             let first = self.parseExpression()
             if self.tok.kind == TokenKind.For:
                 let comprehension = ComprehensionExpr(self.parseComprehension(ckList, first))
+                skipSeparators(self)
                 self.expect(TokenKind.RBracket, "Expected ']' at the end of the comprehension")
                 expression = comprehension
             else:
                 var elements: seq[Expr] = @[first]
+                skipSeparators(self)
                 while self.match(TokenKind.Comma):
+                    skipSeparators(self)
                     if self.tok.kind == TokenKind.RBracket:
                         break
                     elements.add(self.parseExpression())
+                    skipSeparators(self)
                 self.expect(TokenKind.RBracket, "Expected ']' at the end of the list")
                 expression = ListExpr(elements: elements)
     of TokenKind.LBrace:
@@ -1286,6 +1300,7 @@ proc parseSwitchExpression(self: var Parser, start: Token): Expr =
     self.expect(TokenKind.LParen, "Expected '(' after 'switch'")
     let controlling = self.parseExpression()
     self.expect(TokenKind.RParen, "Expected ')' after the switch expression")
+    discard self.match(TokenKind.Do)
     self.expect(TokenKind.LBrace, "Expected '{' at the start of the switch body")
     var clauses: seq[SwitchClause] = @[]
     var seenDefault = false
@@ -1309,11 +1324,16 @@ proc parseSwitchExpression(self: var Parser, start: Token): Expr =
             if clauses.len == 0:
                 self.raiseErrorWithCurrentToken(
                     "Expected 'case' or 'default' at the start of a switch body")
-            let statementStart = self.tok
-            let statement = self.parseStatement()
-            clauses[^1].body.add(statement)
-            if statement.sourceLoc.line == 0:
-                statement.sourceLoc = self.locationOf(statementStart)
+            if self.tok.kind == TokenKind.Do:
+                let caseBody = self.parseBlock()
+                for statement in caseBody:
+                    clauses[^1].body.add(statement)
+            else:
+                let statementStart = self.tok
+                let statement = self.parseStatement()
+                clauses[^1].body.add(statement)
+                if statement.sourceLoc.line == 0:
+                    statement.sourceLoc = self.locationOf(statementStart)
         skipSeparators(self)
     self.expect(TokenKind.RBrace, "Expected '}' at the end of the switch body")
     let switchExpr = SwitchExpr(controllingExpr: controlling, clauses: clauses)

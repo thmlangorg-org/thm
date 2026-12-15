@@ -18,6 +18,11 @@ a != b
 
 Both `not x` and `!x` are logical negation; `!=` is the inequality operator.
 
+English digits (`0`–`9`) and Bangla digits (`০`–`৯`) are both accepted in
+integer and decimal literals. A numeric literal uses one digit set, and an
+expression cannot mix the two sets: `১ + ৩` and `1 + 2` are valid, while
+`1 + ৩` is a syntax error. The digit set resets at a statement boundary.
+
 ## Variables and types
 
 ```thm
@@ -108,9 +113,13 @@ switch context.
 
 ## Switch / case
 
-JavaScript-style switch with braces, parentheses around the controlling
-expression, `case value:` labels and an optional `default:` (at most once).
+JavaScript-style switch with parentheses around the controlling expression,
+`case value:` labels and an optional `default:` (at most once). The switch
+body may use either `{ ... }` or `do { ... }`. After a `case:` or `default:`
+label, write statements directly or use a `do { ... }` block.
 `case` and `default` are reserved words and cannot be used as bare identifiers.
+Bangla spellings are also accepted: `নির্বাচন` or `সুইচ`, `ক্ষেত্র` or `কেস`,
+and `ডিফল্ট` or `পূর্বনির্ধারিত`.
 
 ```thm
 switch (status) {
@@ -160,6 +169,7 @@ func counter(n) do {
 g = counter(3)
 next(g)        # 0
 g.send(10)     # resumes; the sent value becomes the result of `yield`
+g.close()      # runs pending finally blocks and returns none
 for value in g do {
     print(value)
 }
@@ -167,7 +177,9 @@ for value in g do {
 
 `yield value` and `yield from iterable` are only valid inside a function.
 A generator function returns a suspended generator without running its body;
-`next()`/`g.send(v)`/`g.close()` and `for` drive it lazily. A `return` inside a
+`next()`/`g.send(v)`/`g.close()` and `for` drive it lazily. Sending a non-none
+value before the first yield raises `TypeError`. `close()` runs pending
+`finally` blocks. Generator `throw()` is not implemented. A `return` inside a
 generator finishes it (the value is available as the `yield from` result).
 
 ## Comprehensions
@@ -217,10 +229,18 @@ from ..pkg import name
 from pkg import *
 ```
 
-Relative imports resolve against the importing file's package (`__init__.thm`
-for a package, `name.thm` or `name/__init__.thm` for a submodule). Imports are
-cached and execute once; a circular import is a deterministic `ImportError`;
-a module that fails during initialization is not left in the cache.
+An importable package directory is a directory containing `__init__.thm`;
+that file executes as the package module. A plain `name.thm` is a module and
+does not make its parent a package. A subdirectory with `__init__.thm` is also
+importable as a package. Relative imports use the current module's directory
+for `.` and walk to a parent package for each additional dot. Every parent
+must contain `__init__.thm`, so a relative import cannot climb above the
+package root. `-I` adds roots for absolute imports and does not change a
+module's relative package.
+
+Imports are cached by resolved absolute file path and execute once; a circular
+import is a deterministic `ImportError`; a module that fails during
+initialization is not left in the cache.
 
 ```thm
 try do {

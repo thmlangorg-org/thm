@@ -2,6 +2,7 @@ nimcache/
 nimblecache/
 htmldocs/
 thm
+thmlsp
 src/thm
 src/thmlsp
 vscode/node_modules/

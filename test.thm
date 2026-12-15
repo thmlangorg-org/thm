@@ -1,15 +1,6 @@
 
+import sys
 
 
 
-
-
-class A do{
-    func __init__(self) do{
-        self.value = "sobuj"
-    }
-}
-
-
-write(A().value)
-
+write(sys.argv)

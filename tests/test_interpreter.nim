@@ -43,6 +43,13 @@ demo.double(imported) + backend_demo.math.constant + BACKEND_CONSTANT + backend_
         let results = runSource("import sys\nsys.version")
         check results[^1].stringValue == "0.1.0"
 
+    test "sys.argv contains the script path and only script arguments":
+        let results = runSource("import sys\nsys.argv", "app.thm", [], ["hello", "123"])
+        check results[^1].listValue.len == 3
+        check results[^1].listValue[0].stringValue == "app.thm"
+        check results[^1].listValue[1].stringValue == "hello"
+        check results[^1].listValue[2].stringValue == "123"
+
     test "runSource validates before executing":
         expect CatchableError:
             discard runSource("x = 1\nreturn 2")
@@ -99,6 +106,93 @@ person["name"]
         let results = runSource("x = 1\r\ny = 2\r\nx + y\r\n")
         check results[^1].intValue == 3
 
+    test "integer arithmetic overflow becomes OverflowError":
+        let maximum = $high(int)
+        for source in [maximum & " + 1", maximum & " - (-1)",
+                       maximum & " * 2", "2 ** 1000",
+                       "-((0 - " & maximum & ") - 1)"]:
+            var caught = false
+            try:
+                discard runSource(source)
+            except ThmError as error:
+                caught = true
+                check error.exceptionName == "OverflowError"
+            check caught
+
+    test "built-in integer conversions and reductions report numeric edge errors":
+        let maximum = $high(int)
+        let minimumExpr = "(0 - " & maximum & ") - 1"
+        for (source, expected) in [
+                ("sum([" & maximum & ", 1])", "OverflowError"),
+                ("abs(" & minimumExpr & ")", "OverflowError"),
+                ("int(float(\"nan\"))", "ValueError"),
+                ("int(float(\"inf\"))", "OverflowError")]:
+            var caught = false
+            try:
+                discard runSource(source)
+            except ThmError as error:
+                caught = true
+                check error.exceptionName == expected
+            check caught
+
+    test "integer floor division and modulo use floor signs":
+        check runSource("-7 // 3")[^1].intValue == -3
+        check runSource("-7 % 3")[^1].intValue == 2
+        check runSource("7 // -3")[^1].intValue == -3
+        check runSource("7 % -3")[^1].intValue == -2
+
+    test "large integer comparisons keep integer precision":
+        check runSource("9007199254740993 == 9007199254740992.0")[^1].boolValue == false
+        check runSource("9007199254740993 > 9007199254740992.0")[^1].boolValue == true
+
+    test "collection methods validate arity and mutation results":
+        check runSource("items = [3, 1]\nitems.sort(true)")[^1].kind == vkNone
+        check runSource("items = []\nitems.clear()")[^1].kind == vkNone
+        check runSource("d = {}\nd.update({\"x\": 2})")[^1].kind == vkNone
+        for source in ["items = []\nitems.sort(true, false)",
+                       "items = []\nitems.clear(1)",
+                       "text = \"text\"\ntext.startswith()",
+                       "text = \"text\"\ntext.lower(1)",
+                       "sorted([2, 1], key=none)"]:
+            var caughtTypeError = false
+            try:
+                discard runSource(source)
+            except ThmError as error:
+                caughtTypeError = error.exceptionName == "TypeError"
+            check caughtTypeError
+
+    test "augmented indexed assignment evaluates its target once":
+        let results = runSource("""
+count = 0
+items = [1]
+func receiver() do {
+    global count
+    count = count + 1
+    return items
+}
+func position() do {
+    global count
+    count = count + 10
+    return 0
+}
+receiver()[position()] += 2
+count * 10 + items[0]
+""")
+        check results[^1].intValue == 113
+
+    test "id handles empty mutable containers":
+        check runSource("items = []\nid(items) == id(items)")[^1].boolValue
+
+    test "recursive containers compare without unbounded recursion":
+        let results = runSource("""
+left = []
+left.append(left)
+right = []
+right.append(right)
+left == right
+""")
+        check results[^1].boolValue
+
     test "global and nonlocal declarations mutate their intended scopes":
         let results = runSource("""
 value = 1
@@ -132,6 +226,26 @@ second = g.send(9)
 first * 10 + second
 """)
         check results[^1].intValue == 39
+
+    test "generator close runs finally and returns none":
+        let results = runSource("""
+closed = 0
+func values() do {
+    global closed
+    try do {
+        yield 1
+        yield 2
+    } finally do {
+        closed = 7
+    }
+}
+g = values()
+next(g)
+closeResult = g.close()
+closed
+""")
+        check results[^1].intValue == 7
+        check results[^2].kind == vkNone
 
     test "comprehensions filter values and isolate their target scope":
         let results = runSource("""

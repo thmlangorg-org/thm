@@ -1,17 +1,13 @@
 from builtins import registerBuiltinModule, registerBuiltinValue
 
-import std/os
 import ../parser/value
 
-proc registerSysModule*() =
+proc registerSysModule*(arguments: openArray[string] = []) =
     registerBuiltinModule("sys")
     registerBuiltinValue("sys", "version", stringValue("0.1.0"))
-    # Fake command line arguments for now; replace with interpreter startup
-    # arguments when THM exposes them to backend modules.
-    let params = commandLineParams()
     var argv: seq[Value] = @[]
-    for param in params:
-        argv.add(stringValue(param))
+    for argument in arguments:
+        argv.add(stringValue(argument))
     registerBuiltinValue("sys", "argv", listValue(argv))
 
 

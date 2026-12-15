@@ -17,6 +17,15 @@
     "language-server"
   ],
   "main": "./extension.js",
+  "files": [
+    "extension.js",
+    "language-configuration.json",
+    "syntaxes/**",
+    "vendor/**",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE*"
+  ],
   "activationEvents": [
     "onLanguage:thm"
   ],
@@ -62,7 +71,8 @@
     }
   },
   "scripts": {
-    "package": "vsce package"
+    "package": "node package.js",
+    "test": "node ../tests/extension_lifecycle.test.js"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"

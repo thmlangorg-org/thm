@@ -41,6 +41,16 @@ mod.value + renamed + other
         writeFile(main, "import pkg.sub\npkg.sub.answer\n")
         check runFile(main)[^1].intValue == 42
 
+    test "relative imports cannot escape the top-level package":
+        let root = freshRoot("relative_escape")
+        createDir(root / "pkg")
+        writeFile(root / "pkg" / "__init__.thm", "")
+        writeFile(root / "pkg" / "mod.thm", "from .. import outside\n")
+        let main = root / "main.thm"
+        writeFile(main, "import pkg.mod\n")
+        expect CatchableError:
+            discard runFile(main)
+
     test "search paths resolve imports and missing modules fail":
         let root = freshRoot("search_path")
         let dependency = root / "dependencies"
@@ -56,15 +66,16 @@ mod.value + renamed + other
 
     test "repeated imports return the same initialized module":
         let root = freshRoot("cache")
-        writeFile(root / "counter.thm", "value = 1\n")
+        writeFile(root / "counter.thm", "global count\ncount = count + 1\nvalue = 1\n")
         let main = root / "main.thm"
         writeFile(main, """
+count = 0
 import counter as first
 import counter as second
 first.value = 8
-second.value
+second.value + count
 """)
-        check runFile(main)[^1].intValue == 8
+        check runFile(main)[^1].intValue == 9
 
     test "direct and indirect import cycles fail explicitly":
         let direct = freshRoot("direct_cycle")
@@ -86,3 +97,16 @@ second.value
         writeFile(root / "main.thm", "import broken\n")
         expect CatchableError:
             discard runFile(root / "main.thm")
+
+    test "failed initialization can be retried and restores caller context":
+        let root = freshRoot("retry_module")
+        let main = root / "main.thm"
+        let broken = root / "broken.thm"
+        writeFile(broken, "raise ValueError(\"first try\")\n")
+        var interpreter = newInterpreter(main)
+        expect CatchableError:
+            discard interpreter.interpretSource("import broken\n", main)
+        check interpreter.filePath == main
+        writeFile(broken, "answer = 42\n")
+        let values = interpreter.interpretSource("import broken\nbroken.answer\n", main)
+        check values[^1].intValue == 42

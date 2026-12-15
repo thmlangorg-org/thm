@@ -175,11 +175,14 @@ proc listMethod*(receiver: var Value, name: string,
         result = receiver.listValue[index]
         receiver.listValue.delete(index)
     of "clear":
+        if arguments.len != 0: fail("TypeError", "clear() takes no arguments")
         receiver.listValue.setLen(0)
         return noneValue()
     of "copy":
+        if arguments.len != 0: fail("TypeError", "copy() takes no arguments")
         return listValue(receiver.listValue)
     of "sort":
+        if arguments.len > 1: fail("TypeError", "sort() takes at most one argument")
         var reverse = false
         for argument in arguments:
             if argument.kind != vkBool:
@@ -188,6 +191,7 @@ proc listMethod*(receiver: var Value, name: string,
         sortValues(receiver.listValue, reverse)
         return noneValue()
     of "reverse":
+        if arguments.len != 0: fail("TypeError", "reverse() takes no arguments")
         var left = 0
         var right = receiver.listValue.len - 1
         while left < right:
@@ -254,10 +258,13 @@ proc dictMethod*(receiver: var Value, name: string,
                  arguments: seq[Value]): Value =
     case name
     of "keys":
+        if arguments.len != 0: fail("TypeError", "keys() takes no arguments")
         return listValue(dictKeys(receiver))
     of "values":
+        if arguments.len != 0: fail("TypeError", "values() takes no arguments")
         return listValue(dictValues(receiver))
     of "items":
+        if arguments.len != 0: fail("TypeError", "items() takes no arguments")
         return listValue(dictItems(receiver))
     of "get":
         if arguments.len notin 1 .. 2:
@@ -298,9 +305,11 @@ proc dictMethod*(receiver: var Value, name: string,
         result = receiver.dictValue[encoded]
         receiver.dictValue.del(encoded)
     of "clear":
+        if arguments.len != 0: fail("TypeError", "clear() takes no arguments")
         receiver.dictValue.clear()
         return noneValue()
     of "copy":
+        if arguments.len != 0: fail("TypeError", "copy() takes no arguments")
         return copyValue(receiver)
     else:
         fail("AttributeError", "'dict' object has no attribute '" & name & "'")
@@ -316,20 +325,25 @@ proc stringMethod*(receiver: var Value, name: string,
     let text = receiver.stringValue
     case name
     of "lower":
+        if arguments.len != 0: fail("TypeError", "lower() takes no arguments")
         return stringValue(text.toLowerAscii)
     of "upper":
+        if arguments.len != 0: fail("TypeError", "upper() takes no arguments")
         return stringValue(text.toUpperAscii)
     of "strip":
+        if arguments.len > 1: fail("TypeError", "strip() takes at most one argument")
         if arguments.len == 0:
             return stringValue(text.strip())
         let characters = toCharSet(asString(arguments[0], "strip() characters"))
         return stringValue(text.strip(chars = characters))
     of "lstrip":
+        if arguments.len > 1: fail("TypeError", "lstrip() takes at most one argument")
         if arguments.len == 0:
             return stringValue(text.strip(leading = true, trailing = false))
         return stringValue(text.strip(leading = true, trailing = false,
                                       chars = toCharSet(asString(arguments[0], "lstrip() characters"))))
     of "rstrip":
+        if arguments.len > 1: fail("TypeError", "rstrip() takes at most one argument")
         if arguments.len == 0:
             return stringValue(text.strip(leading = false, trailing = true))
         return stringValue(text.strip(leading = false, trailing = true,
@@ -402,8 +416,10 @@ proc stringMethod*(receiver: var Value, name: string,
             return intValue(-1)
         return intValue(text.find(needle, start))
     of "startswith":
+        if arguments.len != 1: fail("TypeError", "startswith() takes exactly one argument")
         return boolValue(text.startsWith(asString(arguments[0], "startswith() argument")))
     of "endswith":
+        if arguments.len != 1: fail("TypeError", "endswith() takes exactly one argument")
         return boolValue(text.endsWith(asString(arguments[0], "endswith() argument")))
     of "count":
         if arguments.len != 1:
@@ -469,9 +485,11 @@ proc setMethod*(receiver: var Value, name: string, arguments: seq[Value]): Value
             fail("KeyError", repr(arguments[0]))
         return noneValue()
     of "clear":
+        if arguments.len != 0: fail("TypeError", "clear() takes no arguments")
         receiver.setValue.setLen(0)
         return noneValue()
     of "copy":
+        if arguments.len != 0: fail("TypeError", "copy() takes no arguments")
         return setValue(receiver.setValue)
     of "union", "intersection", "difference":
         var others: seq[Value] = @[]

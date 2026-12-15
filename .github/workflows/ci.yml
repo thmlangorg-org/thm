@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  nim:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.0.16'
+      - run: nimble test -y
+      - run: nim c -d:release src/thm.nim
+      - run: nim c -d:release src/thmlsp.nim
+
+  release-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.0.16'
+      - run: nim c -d:release src/thm.nim
+      - run: nim c -d:release src/thmlsp.nim
+      - name: Run examples
+        shell: bash
+        run: |
+          ./src/thm examples/hello.thm
+          ./src/thm examples/production_demo.thm
+          ./src/thm examples/exception_handling.thm
+          bash tests/cli_smoke.sh ./src/thm
+          if ./src/thm examples/runtime_error.thm; then
+            echo 'runtime_error.thm unexpectedly succeeded' >&2
+            exit 1
+          fi
+          python3 tests/lsp_protocol.py ./src/thmlsp
+      - name: Package extension
+        working-directory: vscode
+        run: |
+          npm ci
+          npm test
+          npm run package
+      - name: Check release versions
+        run: node scripts/check-version.js

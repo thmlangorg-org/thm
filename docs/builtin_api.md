@@ -1,5 +1,52 @@
 # Nim backend built-in registration
 
+## THM built-ins and collection methods
+
+The global built-ins currently have these argument forms:
+
+| Built-in | THM call form | Keyword behavior |
+| --- | --- | --- |
+| `print`, `write`, `দেখাও` | Any number of values | `sep`/`end`, or Bangla `বিভাজক`/`শেষ` for `দেখাও` |
+| `len`, `repr`, `type`, `abs`, `id`, `callable`, `hash`, `iter`, `any`, `all`, `reversed` | One positional argument | Rejected |
+| `str`, `float`, `bool`, `list`, `tuple`, `set` | Zero or one positional argument | Rejected |
+| `int` | Zero to two positional arguments: `value[, base]` | Rejected |
+| `isinstance` | Two positional arguments | Rejected |
+| `round` | One or two positional arguments: `value[, digits]` | Rejected |
+| `min`, `max` | One iterable or multiple values | Rejected |
+| `sum` | `iterable[, start]` | Rejected |
+| `sorted` | One iterable | `reverse` is supported; other keywords, including `key`, raise `TypeError` |
+| `enumerate` | `iterable[, start]` | Rejected |
+| `zip` | Any number of iterables | Rejected |
+| `range` | `stop`, `start, stop`, or `start, stop, step` | Rejected |
+| `next` | `iterator[, default]` | Rejected |
+| `getattr` | `object, name[, default]` | Rejected |
+| `hasattr` | `object, name` | Rejected |
+| `setattr` | `object, name, value` | Rejected |
+
+All other global calls are listed in the backend registry API below or are
+provided by THM code. `int(float)` rejects NaN and infinity with `ValueError`
+and `OverflowError`, respectively. Integer arithmetic and integer summation
+raise `OverflowError` when the result is outside the platform integer range.
+
+Built-in collection methods accept positional arguments only. Their signatures
+and return behavior are:
+
+| Receiver | Methods |
+| --- | --- |
+| list | `append(value)`, `extend(iterable)`, `insert(index, value)`, `remove(value)`, `pop([index])`, `clear()`, `copy()`, `sort([reverse: bool])`, `reverse()`, `index(value[, start[, stop]])`, `count(value)` |
+| dict | `keys()`, `values()`, `items()`, `get(key[, default])`, `setdefault(key[, default])`, `update(dict)`, `pop(key[, default])`, `clear()`, `copy()` |
+| str | `lower()`, `upper()`, `strip([chars])`, `lstrip([chars])`, `rstrip([chars])`, `replace(old, new[, count])`, `split([separator])`, `join(list_or_tuple)`, `find(sub[, start])`, `startswith(prefix)`, `endswith(suffix)`, `count(sub)` |
+| tuple | `count(value)`, `index(value)` |
+| set | `add(value)`, `remove(value)`, `discard(value)`, `clear()`, `copy()`, `union(*sets)`, `intersection(*sets)`, `difference(*sets)` |
+
+Mutating methods return `none`, except `list.pop`, `dict.pop`, and
+`dict.setdefault`, which return the removed or stored value. `copy()` returns a
+shallow copy. String case conversion uses ASCII case rules. `list.sort` takes
+one optional positional boolean; it does not accept a `key` callback. Method
+keyword arguments raise `TypeError`.
+
+## Nim backend built-in registration
+
 Import the built-in registry and value definitions from the Nim backend, then
 register exports before constructing an interpreter. Registration affects
 interpreters created after the call.

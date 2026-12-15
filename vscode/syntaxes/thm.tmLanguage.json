@@ -75,7 +75,7 @@
       "patterns": [
         {
           "name": "constant.numeric.thm",
-          "match": "\\b(?:0[xX][0-9A-Fa-f]+|0[bB][01]+|\\d+(?:\\.\\d+)?)\\b"
+          "match": "\\b(?:0[xX][0-9A-Fa-f]+|0[bB][01]+|[0-9](?:_?[0-9])*(?:\\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?)\\b|[০-৯]+(?:\\.[০-৯]+)?(?:[eE][+-]?[০-৯]+)?"
         }
       ]
     },
@@ -83,11 +83,11 @@
       "patterns": [
         {
           "name": "keyword.control.thm",
-          "match": "\\b(?:if|elif|else|while|for|break|continue|switch|case|default|try|except|finally|raise|return|pass|yield|global|nonlocal)\\b|(?:যদি|নহলে|অন্যথায়|যখন|যতক্ষণ|জন্য|ভাঙ|ভাঙা|চালিয়ে_যাও|চালিয়ে|চল|চেষ্টা|ধরা|অবশেষ|উত্থাপন|ফেরত|ফিরত|প্রচলিত|চলো|বৈশ্বিক)"
+          "match": "\\b(?:if|elif|else|while|for|break|continue|switch|case|default|try|except|finally|raise|return|pass|yield|global|nonlocal)\\b|(?:যদি|নহলে|অন্যথায়|যখন|যতক্ষণ|জন্য|ভাঙ|ভাঙা|চালিয়ে_যাও|চালিয়ে|চল|চেষ্টা|ধরা|অবশেষ|উত্থাপন|ফেরত|ফিরত|প্রচলিত|চলো|বৈশ্বিক|সুইচ|নির্বাচন|কেস|ক্ষেত্র|ডিফল্ট|পূর্বনির্ধারিত)"
         },
         {
           "name": "storage.type.thm",
-          "match": "\\b(?:func|fun|function|class|typedef|static|async|await|lambda|import|from|as|do|and|or|not|in|is|super)\\b|(?:ফাংশন|শ্রেণি|শ্রেনি|ক্লাস|প্রয়োগ|আনয়ন|থেকে|যেমন|কর|করো|এবং|অথবা|না|মধ্যে|মধ্যেনয়|হয়|হয়না|অপেক্ষা|অপেক্ষিত|সমকালীন|ল্যাম্বডা|ধরন|টাইপ|স্থির|সুপার)"
+          "match": "\\b(?:func|function|class|typedef|static|async|await|lambda|import|from|as|do|and|or|not|in|is|super)\\b|(?:ফাংশন|শ্রেণি|শ্রেনি|ক্লাস|প্রয়োগ|আনয়ন|থেকে|যেমন|কর|করো|এবং|অথবা|না|মধ্যে|মধ্যেনয়|হয়|হয়না|অপেক্ষা|অপেক্ষিত|সমকালীন|ল্যাম্বডা|ধরন|টাইপ|স্থির|সুপার)"
         }
       ]
     },
@@ -95,7 +95,7 @@
       "patterns": [
         {
           "name": "entity.name.function.thm",
-          "match": "\\b(?:func|fun|function)\\s+([A-Za-z_][A-Za-z_0-9]*)|(?:ফাংশন)\\s+([^\\s({]+)"
+          "match": "\\b(?:func|function)\\s+([A-Za-z_][A-Za-z_0-9]*)|(?:ফাংশন)\\s+([^\\s({]+)"
         },
         {
           "name": "support.function.builtin.thm",
