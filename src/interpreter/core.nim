@@ -31,9 +31,13 @@ import ../runtime/values
 import ../runtime/errors
 import ../runtime/methods
 import ../modules/builtins as builtinModule
+import ../modules/sys as builtinSysModule
 import ../semantic/validate as semantic
 export semantic
 export environment
+
+
+import ../modules/register
 
 var controlCRequested = false
 
@@ -55,8 +59,13 @@ type
         loader*: ModuleLoader
         ## cache: absolute module path -> module value
         modules*: Table[string, Value]
+        ## Modules implemented directly by the Nim backend.
+        builtinModules*: Table[string, Value]
         ## modules currently being executed (circular import detection)
         loading*: seq[string]
+        ## Explicit module states are useful to prevent a half-built namespace
+        ## from being returned during recursive imports.
+        moduleStates*: Table[string, int]
         frames: seq[StackFrame]
         currentFunction: FunctionObj
         sourceStack: seq[string]
@@ -66,6 +75,28 @@ type
         installedBuiltins: seq[string]
         ## class whose body defines the method currently executing (for super)
         currentClass: Value
+
+type
+    GeneratorCont = proc(sent: Value): Value {.closure.}
+    YieldSignal = ref object of CatchableError
+        yielded: Value
+        cont: GeneratorCont
+    TryHandler = ref object
+        clauses: seq[ExceptClause]
+        finallyBody: seq[Expr]
+        continuation: GeneratorCont
+    GenState = ref object of RootObj
+        function: FunctionObj
+        body: seq[Expr]
+        environment: Environment
+        cont: GeneratorCont
+        started: bool
+        finished: bool
+        running: bool
+        returnValue: Value
+        handlers: seq[TryHandler]
+
+var activeInterpreter: Interpreter
 
 # ---- forward declarations ---------------------------------------------------
 
@@ -99,6 +130,33 @@ proc buildClass(self: Interpreter, expr: ClassExpr): Value
 proc findProperty(klass: Value, name: string): PropertyObj
 proc assignTarget*(self: Interpreter, target: Expr, value: Value,
                   location: SourceLocation)
+proc newGenerator*(self: Interpreter, function: FunctionObj,
+                   environment: Environment): Value
+proc nextGenerator*(self: Interpreter, generator: Value,
+                    sent: Value): tuple[hasValue: bool, value: Value]
+proc bodyContainsYield(body: seq[Expr]): bool
+proc callGeneratorMethod(self: Interpreter, receiver: Value, name: string,
+                         arguments: seq[Value], location: SourceLocation): Value
+proc evalUnary(self: Interpreter, operatorKind: TokenKind, operand: Value,
+               location: SourceLocation): Value
+proc finishAssignment(self: Interpreter, expr: AssignmentExpr, value: Value,
+                      location: SourceLocation): Value
+proc evalExprList(self: Interpreter, expressions: seq[Expr], index: int,
+                  collected: seq[Value],
+                  k: proc(items: seq[Value]): Value): Value
+proc evalCallArguments(self: Interpreter, callExpr: CallExpr, index: int,
+                       arguments: seq[Value],
+                       keywords: seq[tuple[name: string, value: Value]],
+                       k: proc(arguments: seq[Value],
+                               keywords: seq[tuple[name: string, value: Value]]): Value): Value
+proc performCall(self: Interpreter, expr: CallExpr, receiver: Value,
+                 hasReceiver: bool, arguments: seq[Value],
+                 keywords: seq[tuple[name: string, value: Value]],
+                 location: SourceLocation): Value
+proc evaluateIndex(self: Interpreter, expr: IndexExpr, objectValue: Value,
+                   indexValue: Value, location: SourceLocation): Value
+proc evaluateSlice(self: Interpreter, expr: SliceExpr, objectValue: Value,
+                   location: SourceLocation): Value
 proc executeImport(self: Interpreter, expr: ImportExpr, location: SourceLocation): Value
 proc normalizeError*(self: Interpreter, exceptionName, message: string,
                      location: SourceLocation) {.noreturn.}
@@ -131,7 +189,7 @@ proc tracebackAt(self: Interpreter, location: SourceLocation): seq[StackFrame] =
     var traceback: seq[StackFrame] = @[]
     traceback.add(self.frameFor(if self.currentFunction !=
             nil: self.currentFunction.name
-                                else: "<module>", location))
+                                else: "module", location))
     for index in countdown(self.frames.len - 1, 0):
         traceback.add(self.frames[index])
     traceback
@@ -215,7 +273,9 @@ proc newInterpreter*(filePath = "", moduleSearchPaths: openArray[string] = []): 
         environment: nil,
         loader: loader,
         modules: initTable[string, Value](),
+        builtinModules: initTable[string, Value](),
         loading: @[],
+        moduleStates: initTable[string, int](),
         frames: @[],
         callDepth: 0,
         installedBuiltins: @[],
@@ -224,6 +284,7 @@ proc newInterpreter*(filePath = "", moduleSearchPaths: openArray[string] = []): 
     result.environment = result.globals
     result.sourceStack.add(sourceOf(filePath))
     result.installBuiltins()
+    activeInterpreter = result
 
 proc installRuntimeHooks() =
     ## One-time wiring of the hooks built-in functions use to reach the
@@ -296,6 +357,21 @@ proc installRuntimeHooks() =
                 discard
             fail("AttributeError", "'" & typeName(value) & "' object has no attribute '" &
                  name & "'"),
+        nextValue: proc(value: Value): Value =
+            ## used by the `next()` built-in
+            if value.kind == vkGenerator:
+                if activeInterpreter.isNil:
+                    fail("RuntimeError", "no active interpreter")
+                let produced = activeInterpreter.nextGenerator(value, noneValue())
+                if not produced.hasValue:
+                    fail("StopIteration", "")
+                return produced.value
+            fail("TypeError", "'" & typeName(value) & "' object is not an iterator"),
+        iterValue: proc(value: Value): Value =
+            ## used by the `iter()` built-in
+            if value.kind == vkGenerator:
+                return value
+            fail("TypeError", "'" & typeName(value) & "' object is not iterable"),
         setAttributeOf: proc(value: Value, name: string, newValue: Value) =
             case value.kind
             of vkInstance:
@@ -311,6 +387,7 @@ proc installRuntimeHooks() =
 proc installBuiltins(self: Interpreter) =
     ## Installs the built-in function registry into the global scope. The
     ## registry is the single definition of every built-in name.
+    builtinSysModule.registerSysModule()
     installRuntimeHooks()
     let registry = newBuiltinRegistry()
     for name in registry.names():
@@ -318,6 +395,10 @@ proc installBuiltins(self: Interpreter) =
         let native = NativeObj(name: name, fn: function)
         self.globals.define(name, nativeValue(native))
         self.installedBuiltins.add(name)
+    for name, value in builtinModule.builtinValues():
+        self.globals.define(name, value)
+    for name in builtinModule.builtinModuleNames():
+        self.builtinModules[name] = builtinModule.createBuiltinModule(name)
     self.globals.define("true", boolValue(true))
     self.globals.define("false", boolValue(false))
     self.globals.define("none", noneValue())
@@ -326,7 +407,10 @@ proc installBuiltins(self: Interpreter) =
                       ("AttributeError", "Exception"), ("IndexError", "Exception"),
                       ("KeyError", "Exception"), ("RuntimeError", "Exception"),
                       ("ZeroDivisionError", "RuntimeError"),
-                      ("ImportError", "Exception"), ("StopIteration", "Exception")]:
+                      ("ImportError", "Exception"), ("StopIteration", "Exception"),
+                      ("SyntaxError", "Exception"), ("IndentationError", "SyntaxError"),
+                      ("KeyboardInterrupt", "Exception")
+                      ]:
         let klass = ClassObj(name: classPair[0], bases: @[], isException: true,
                              parentException: classPair[1])
         klass.mro = @[classValue(klass)]
@@ -350,6 +434,14 @@ proc setVariable*(self: Interpreter, name: string, value: Value,
                   globalNames: seq[string] = @[]) =
     if name in globalNames:
         self.globals.define(name, value)
+        return
+    if self.environment.globalNames.hasKey(name):
+        self.globals.define(name, value)
+        return
+    if self.environment.nonlocalNames.hasKey(name):
+        if not self.environment.assignNonlocal(name, value):
+            self.normalizeError("SyntaxError", "no binding for nonlocal '" & name &
+                                "'", self.currentLocation(IdentifierExpr(name: name)))
         return
     if not self.environment.assign(name, value):
         self.environment.define(name, value)
@@ -436,6 +528,13 @@ proc iterableItems*(self: Interpreter, value: Value,
     of vkDict:
         for key in value.dictValue.keys:
             result.add(stringValue(originalKey(key)))
+    of vkGenerator:
+        ## collect lazily, one resume at a time, until exhaustion
+        while true:
+            let produced = self.nextGenerator(value, noneValue())
+            if not produced.hasValue:
+                break
+            result.add(produced.value)
     else:
         self.normalizeError("TypeError", "'" & typeName(value) & "' object is not iterable",
                             location)
@@ -459,6 +558,12 @@ proc modInt(a, b: int): int =
 
 # ---- equality / comparison --------------------------------------------------
 
+proc evalCps(self: Interpreter, state: GenState, expr: Expr,
+             k: GeneratorCont): Value
+proc execStmtCps(self: Interpreter, state: GenState, stmt: Expr,
+                 k: GeneratorCont): Value
+proc execBlockCps(self: Interpreter, state: GenState, statements: seq[Expr],
+                  start: int, k: GeneratorCont): Value
 proc evaluateComparison(self: Interpreter, operatorKind: TokenKind,
                         leftValue, rightValue: Value,
                         location: SourceLocation): bool =
@@ -865,6 +970,10 @@ proc executeFunction(self: Interpreter, function: FunctionObj, arguments: seq[Va
         withReceiver.add(positional)
         positional = withReceiver
     let callEnvironment = self.bindArguments(function, positional, keywords, location)
+    if function.isGenerator:
+        ## A generator function does not run its body: it returns a suspended
+        ## generator object. The body executes lazily, one resume at a time.
+        return self.newGenerator(function, callEnvironment)
     let savedEnvironment = self.environment
     let savedFunction = self.currentFunction
     let savedClass = self.currentClass
@@ -903,7 +1012,7 @@ proc makeFunction(self: Interpreter, expr: FunctionExpr): Value =
         generics: expr.generics,
         body: @[],
         isAsync: expr.isAsync,
-        isGenerator: false,
+        isGenerator: bodyContainsYield(expr.body),
         source: expr.sourceLoc,
         closureEnvironment: nil,
         decorators: @[]
@@ -1052,16 +1161,48 @@ proc buildClass(self: Interpreter, expr: ClassExpr): Value =
     var klass = ClassObj(name: expr.name, bases: bases, source: self.currentLocation(expr),
                          isException: isException, parentException: parentException)
     let classObject = classValue(klass)
-    var mro: seq[Value] = @[classObject]
+    ## Compute C3 linearization. A simple concatenation works for single
+    ## inheritance but gives incorrect lookup order for diamonds and accepts
+    ## contradictory multiple inheritance hierarchies.
+    var remaining: seq[seq[Value]] = @[]
     for base in bases:
-        for entry in base.classValue.mro:
-            var present = false
-            for existing in mro:
-                if existing.classValue == entry.classValue:
-                    present = true
+        remaining.add(base.classValue.mro)
+    if bases.len > 0:
+        remaining.add(bases)
+    var mro: seq[Value] = @[classObject]
+    while true:
+        var hasEntries = false
+        for sequence in remaining:
+            if sequence.len > 0:
+                hasEntries = true
+                break
+        if not hasEntries:
+            break
+
+        var candidate = noneValue()
+        for sequence in remaining:
+            if sequence.len == 0:
+                continue
+            let head = sequence[0]
+            var appearsInTail = false
+            for other in remaining:
+                for index in 1 ..< other.len:
+                    if other[index].classValue == head.classValue:
+                        appearsInTail = true
+                        break
+                if appearsInTail:
                     break
-            if not present:
-                mro.add(entry)
+            if not appearsInTail:
+                candidate = head
+                break
+        if candidate.kind != vkClass:
+            self.normalizeError("TypeError", "cannot create a consistent method resolution order " &
+                                "for class '" & expr.name & "'", self.currentLocation(expr))
+        mro.add(candidate)
+        for index in 0 ..< remaining.len:
+            if remaining[index].len > 0 and
+                    remaining[index][0].classValue == candidate.classValue:
+                remaining[index].delete(0)
     klass.mro = mro
 
     let savedEnvironment = self.environment
@@ -1160,21 +1301,23 @@ method visitIdentifierExpr*(self: Interpreter, expr: IdentifierExpr): Value =
         if not receiver.found or receiver.value.kind != vkInstance:
             self.normalizeError("RuntimeError", "'super' outside a method",
                                 self.currentLocation(expr))
-        var owner = self.currentClass
-        if owner.kind != vkClass:
-            owner = receiver.value.instanceValue.klass
-        var superClass = noneValue()
-        for index, entry in owner.classValue.mro:
-            if index == 0:
-                continue
-            superClass = entry
-            break
-        var superInstance = receiver.value
-        if superClass.kind == vkClass:
-            var proxy = InstanceObj(klass: superClass, fields: initTable[string, Value]())
-            proxy.superReceiver = receiver.value
-            superInstance = instanceValue(proxy)
-        return superInstance
+        let owner = if self.currentClass.kind == vkClass:
+                        self.currentClass
+                    else:
+                        receiver.value.instanceValue.klass
+        let receiverClass = receiver.value.instanceValue.klass
+        for index, entry in receiverClass.classValue.mro:
+            if entry.classValue == owner.classValue:
+                if index + 1 >= receiverClass.classValue.mro.len:
+                    self.normalizeError("RuntimeError", "no next class in method resolution order",
+                                        self.currentLocation(expr))
+                let superClass = receiverClass.classValue.mro[index + 1]
+                var proxy = InstanceObj(klass: superClass,
+                                        fields: initTable[string, Value]())
+                proxy.superReceiver = receiver.value
+                return instanceValue(proxy)
+        self.normalizeError("RuntimeError", "current class is not in the receiver's method resolution order",
+                            self.currentLocation(expr))
     let found = self.lookup(expr.name)
     if found.found:
         return share(found.value)
@@ -1214,10 +1357,8 @@ method visitDictExpr*(self: Interpreter, expr: DictExpr): Value =
     result.dictData.originals = originals
     result
 
-method visitIndexExpr*(self: Interpreter, expr: IndexExpr): Value =
-    let objectValue = expr.objectExpr.accept(self)
-    let location = self.currentLocation(expr)
-    let indexValue = expr.index.accept(self)
+proc evaluateIndex(self: Interpreter, expr: IndexExpr, objectValue: Value,
+                   indexValue: Value, location: SourceLocation): Value =
     if objectValue.kind == vkDict:
         let found = dictLookup(objectValue, indexValue)
         if not found.found:
@@ -1239,6 +1380,12 @@ method visitIndexExpr*(self: Interpreter, expr: IndexExpr): Value =
     else:
         self.normalizeError("TypeError", "'" & typeName(objectValue) &
                             "' object is not subscriptable", location)
+
+method visitIndexExpr*(self: Interpreter, expr: IndexExpr): Value =
+    let objectValue = expr.objectExpr.accept(self)
+    let location = self.currentLocation(expr)
+    let indexValue = expr.index.accept(self)
+    self.evaluateIndex(expr, objectValue, indexValue, location)
 
 proc sliceBounds(self: Interpreter, length: int, startExpr, stopExpr, stepExpr: Expr,
                  location: SourceLocation): tuple[start, stop, step: int] =
@@ -1266,9 +1413,8 @@ proc sliceBounds(self: Interpreter, length: int, startExpr, stopExpr, stepExpr: 
         if stop < 0: stop += length
     (start, stop, step)
 
-method visitSliceExpr*(self: Interpreter, expr: SliceExpr): Value =
-    let objectValue = expr.objectExpr.accept(self)
-    let location = self.currentLocation(expr)
+proc evaluateSlice(self: Interpreter, expr: SliceExpr, objectValue: Value,
+                   location: SourceLocation): Value =
     case objectValue.kind
     of vkList, vkTuple, vkString:
         let length =
@@ -1305,6 +1451,10 @@ method visitSliceExpr*(self: Interpreter, expr: SliceExpr): Value =
         self.normalizeError("TypeError", "'" & typeName(objectValue) &
                             "' object is not subscriptable", location)
 
+method visitSliceExpr*(self: Interpreter, expr: SliceExpr): Value =
+    let objectValue = expr.objectExpr.accept(self)
+    self.evaluateSlice(expr, objectValue, self.currentLocation(expr))
+
 method visitAttributeExpr*(self: Interpreter, expr: AttributeExpr): Value =
     let objectValue = expr.objectExpr.accept(self)
     self.getAttribute(objectValue, expr.attribute, self.currentLocation(expr))
@@ -1335,6 +1485,30 @@ method visitTernaryExpr*(self: Interpreter, expr: TernaryExpr): Value =
         return expr.thenExpr.accept(self)
     expr.elseExpr.accept(self)
 
+method visitSwitchExpr*(self: Interpreter, expr: SwitchExpr): Value =
+    let switchValue = expr.controllingExpr.accept(self)
+    var startIndex = -1
+    var defaultIndex = -1
+    for index, clause in expr.clauses:
+        if clause.isDefault:
+            defaultIndex = index
+        elif startIndex < 0:
+            let caseValue = clause.caseValue.accept(self)
+            if self.evaluateComparison(TokenKind.EqEq, switchValue, caseValue,
+                                       self.currentLocation(clause.caseValue)):
+                startIndex = index
+    if startIndex < 0:
+        startIndex = defaultIndex
+    if startIndex < 0:
+        return noneValue()
+    var resultValue = noneValue()
+    try:
+        for index in startIndex ..< expr.clauses.len:
+            resultValue = self.executeBlock(expr.clauses[index].body)
+    except BreakSignal:
+        discard
+    return resultValue
+
 method visitWhileExpr*(self: Interpreter, expr: WhileExpr): Value =
     var resultValue = noneValue()
     var broke = false
@@ -1355,6 +1529,29 @@ method visitWhileExpr*(self: Interpreter, expr: WhileExpr): Value =
 
 method visitForExpr*(self: Interpreter, expr: ForExpr): Value =
     let iterable = expr.iterable.accept(self)
+    if iterable.kind == vkGenerator:
+        ## lazy: pull one item per iteration so infinite generators work
+        var resultValue = noneValue()
+        var broke = false
+        while true:
+            let produced = self.nextGenerator(iterable, noneValue())
+            if not produced.hasValue:
+                break
+            let item = produced.value
+            if expr.targetExpr != nil:
+                self.assignTarget(expr.targetExpr, item, self.currentLocation(expr))
+            else:
+                self.environment.define(expr.target, item)
+            try:
+                resultValue = self.executeBlock(expr.body)
+            except BreakSignal:
+                broke = true
+                break
+            except ContinueSignal:
+                continue
+        if not broke and expr.elseBody.len > 0:
+            resultValue = self.executeBlock(expr.elseBody)
+        return resultValue
     let items = self.iterableItems(iterable, self.currentLocation(expr))
     var resultValue = noneValue()
     var broke = false
@@ -1390,6 +1587,16 @@ method visitContinueExpr*(self: Interpreter, expr: ContinueExpr): Value =
     raise ContinueSignal()
 
 method visitPassExpr*(self: Interpreter, expr: PassExpr): Value = noneValue()
+
+method visitGlobalExpr*(self: Interpreter, expr: GlobalExpr): Value =
+    for name in expr.names:
+        self.environment.declareGlobal(name)
+    noneValue()
+
+method visitNonlocalExpr*(self: Interpreter, expr: NonlocalExpr): Value =
+    for name in expr.names:
+        self.environment.declareNonlocal(name)
+    noneValue()
 
 method visitRaiseExpr*(self: Interpreter, expr: RaiseExpr): Value =
     let location = self.currentLocation(expr)
@@ -1442,13 +1649,13 @@ method visitBinaryExpr*(self: Interpreter, expr: BinaryExpr): Value =
                                                  self.currentLocation(expr)))
     self.evalBinary(operatorKind, leftValue, rightValue, self.currentLocation(expr))
 
-method visitUnaryExpr*(self: Interpreter, expr: UnaryExpr): Value =
-    let operand = expr.operand.accept(self)
-    case expr.opr.kind
+proc evalUnary(self: Interpreter, operatorKind: TokenKind, operand: Value,
+               location: SourceLocation): Value =
+    case operatorKind
     of Add:
         if not isNumber(operand):
             self.normalizeError("TypeError", "bad operand type for unary +: '" &
-                                typeName(operand) & "'", self.currentLocation(expr))
+                                typeName(operand) & "'", location)
         operand
     of Sub:
         case operand.kind
@@ -1456,17 +1663,20 @@ method visitUnaryExpr*(self: Interpreter, expr: UnaryExpr): Value =
         of vkFloat: floatValue(-operand.floatValue)
         else:
             self.normalizeError("TypeError", "bad operand type for unary -: '" &
-                                typeName(operand) & "'", self.currentLocation(expr))
+                                typeName(operand) & "'", location)
     of Not:
         boolValue(not truthy(operand))
     of BitwiseNot:
         if operand.kind != vkInt:
             self.normalizeError("TypeError", "bad operand type for unary ~: '" &
-                                typeName(operand) & "'", self.currentLocation(expr))
+                                typeName(operand) & "'", location)
         intValue(not operand.intValue)
     else:
-        self.normalizeError("RuntimeError", "unsupported unary operator",
-                            self.currentLocation(expr))
+        self.normalizeError("RuntimeError", "unsupported unary operator", location)
+
+method visitUnaryExpr*(self: Interpreter, expr: UnaryExpr): Value =
+    let operand = expr.operand.accept(self)
+    self.evalUnary(expr.opr.kind, operand, self.currentLocation(expr))
 
 proc assignTarget*(self: Interpreter, target: Expr, value: Value,
                    location: SourceLocation) =
@@ -1510,6 +1720,12 @@ proc assignTarget*(self: Interpreter, target: Expr, value: Value,
             objectValue.instanceValue.fields[attributeExpr.attribute] = value
         elif objectValue.kind == vkClass:
             objectValue.classValue.attrs[attributeExpr.attribute] = value
+        elif objectValue.kind == vkModule:
+            objectValue.moduleValue.namespace[attributeExpr.attribute] = value
+        elif objectValue.kind == vkDict:
+            objectValue.dictValue[hashKey(stringValue(attributeExpr.attribute))] = value
+            objectValue.dictData.originals[hashKey(stringValue(attributeExpr.attribute))] =
+                stringValue(attributeExpr.attribute)
         else:
             self.normalizeError("AttributeError", "'" & typeName(objectValue) &
                                 "' object attribute '" & attributeExpr.attribute &
@@ -1564,6 +1780,18 @@ proc annotationMatches(self: Interpreter, value: Value, annotation: string): boo
             return true
     false
 
+proc finishAssignment(self: Interpreter, expr: AssignmentExpr, value: Value,
+                      location: SourceLocation): Value =
+    if expr.typeName.len > 0 and not self.annotationMatches(value, expr.typeName):
+        self.normalizeError("TypeError", "variable '" & expr.name & "' expects " &
+                            expr.typeName & ", got " & typeName(value), location)
+    if expr.target != nil and not (expr.target of IdentifierExpr):
+        self.assignTarget(expr.target, value, location)
+    else:
+        let name = if expr.target != nil: IdentifierExpr(expr.target).name else: expr.name
+        self.setVariable(name, value, expr.globalNames)
+    value
+
 method visitAssignmentExpr*(self: Interpreter, expr: AssignmentExpr): Value =
     let location = self.currentLocation(expr)
     if expr.operatorKind.kind != Assign and expr.operatorKind.kind != Eof:
@@ -1572,52 +1800,111 @@ method visitAssignmentExpr*(self: Interpreter, expr: AssignmentExpr): Value =
                          else: ExprDef(IdentifierExpr(name: expr.name))
         let current = Expr(targetExpr).accept(self)
         let right = expr.value.accept(self)
-        result = self.evalBinary(operatorKind, current, right, location)
-    else:
-        result = expr.value.accept(self)
-    if expr.typeName.len > 0 and not self.annotationMatches(result, expr.typeName):
-        self.normalizeError("TypeError", "variable '" & expr.name & "' expects " &
-                            expr.typeName & ", got " & typeName(result), location)
-    if expr.target != nil and not (expr.target of IdentifierExpr):
-        self.assignTarget(expr.target, result, location)
-    else:
-        let name = if expr.target != nil: IdentifierExpr(expr.target).name else: expr.name
-        self.setVariable(name, result, expr.globalNames)
-    return result
+        let computed = self.evalBinary(operatorKind, current, right, location)
+        return self.finishAssignment(expr, computed, location)
+    let result = expr.value.accept(self)
+    self.finishAssignment(expr, result, location)
 
-method visitCallExpr*(self: Interpreter, expr: CallExpr): Value =
-    let location = self.currentLocation(expr)
-    var arguments: seq[Value] = @[]
-    var keywords: seq[tuple[name: string, value: Value]] = @[]
-    let isMethodCall = expr.callee of AttributeExpr
-    if isMethodCall:
+proc evalExprList(self: Interpreter, expressions: seq[Expr], index: int,
+                  collected: seq[Value],
+                  k: proc(items: seq[Value]): Value): Value =
+    if index >= expressions.len:
+        return k(collected)
+    let value = expressions[index].accept(self)
+    self.evalExprList(expressions, index + 1, collected & @[value], k)
+
+proc evalCallArguments(self: Interpreter, callExpr: CallExpr, index: int,
+                       arguments: seq[Value],
+                       keywords: seq[tuple[name: string, value: Value]],
+                       k: proc(arguments: seq[Value],
+                               keywords: seq[tuple[name: string, value: Value]]): Value): Value =
+    ## CPS version of call-argument evaluation: expands `*`/`**` in source
+    ## order and reports duplicate keyword values.
+    if index >= callExpr.argumentList.len:
+        return k(arguments, keywords)
+    let argument = callExpr.argumentList[index]
+    case argument.kind
+    of argPositional:
+        return self.evalCps(GenState(nil), argument.value, proc(value: Value): Value =
+            return self.evalCallArguments(callExpr, index + 1, arguments & @[value], keywords, k))
+    of argKeyword:
+        return self.evalCps(GenState(nil), argument.value, proc(value: Value): Value =
+            for keyword in keywords:
+                if keyword.name == argument.name:
+                    self.normalizeError("TypeError", "multiple values for argument '" &
+                                        argument.name & "'", self.currentLocation(callExpr))
+            return self.evalCallArguments(callExpr, index + 1, arguments,
+                                          keywords & @[(argument.name, value)], k))
+    of argStar:
+        return self.evalCps(GenState(nil), argument.value, proc(value: Value): Value =
+            let items = self.iterableItems(value, self.currentLocation(callExpr))
+            return self.evalCallArguments(callExpr, index + 1, arguments & items, keywords, k))
+    of argStarStar:
+        return self.evalCps(GenState(nil), argument.value, proc(value: Value): Value =
+            if value.kind != vkDict:
+                self.normalizeError("TypeError", "argument after ** must be a dict",
+                                    self.currentLocation(callExpr))
+            var nextKeywords = keywords
+            for key, item in value.dictValue:
+                let name = originalKey(key)
+                for keyword in nextKeywords:
+                    if keyword.name == name:
+                        self.normalizeError("TypeError", "multiple values for argument '" &
+                                            name & "'", self.currentLocation(callExpr))
+                nextKeywords.add((name, item))
+            return self.evalCallArguments(callExpr, index + 1, arguments, nextKeywords, k))
+
+proc expandCallArguments(self: Interpreter, callArguments: seq[CallArgument],
+                         arguments: var seq[Value],
+                         keywords: var seq[tuple[name: string, value: Value]],
+                         location: SourceLocation) =
+    var seenKeywords = initTable[string, bool]()
+    for keyword in keywords:
+        seenKeywords[keyword.name] = true
+    proc addKeywords(self: Interpreter, name: string, item: Value,
+                     seenKeywords: var Table[string, bool],
+                     keywords: var seq[tuple[name: string, value: Value]],
+                     location: SourceLocation) =
+        if seenKeywords.hasKey(name):
+            self.normalizeError("TypeError", "multiple values for argument '" &
+                                name & "'", location)
+        seenKeywords[name] = true
+        keywords.add((name, item))
+    for argument in callArguments:
+        case argument.kind
+        of argPositional: arguments.add(argument.value.accept(self))
+        of argKeyword:
+            let value = argument.value.accept(self)
+            addKeywords(self, argument.name, value, seenKeywords, keywords, location)
+        of argStar:
+            let items = self.iterableItems(argument.value.accept(self), location)
+            for item in items:
+                arguments.add(item)
+        of argStarStar:
+            let mapping = argument.value.accept(self)
+            if mapping.kind != vkDict:
+                self.normalizeError("TypeError", "argument after ** must be a dict", location)
+            for key, item in mapping.dictValue:
+                addKeywords(self, originalKey(key), item, seenKeywords, keywords, location)
+
+proc performCall(self: Interpreter, expr: CallExpr, receiver: Value,
+                 hasReceiver: bool, arguments: seq[Value],
+                 keywords: seq[tuple[name: string, value: Value]],
+                 location: SourceLocation): Value =
+    if hasReceiver:
         let attribute = AttributeExpr(expr.callee)
-        var receiver = attribute.objectExpr.accept(self)
-        var callArguments = expr.argumentList
-        if callArguments.len == 0:
-            for argument in expr.arguments:
-                callArguments.add(CallArgument(kind: argPositional, value: argument))
-            for keyword in expr.keywordArguments:
-                callArguments.add(CallArgument(kind: argKeyword, name: keyword.name,
-                                               value: keyword.value))
-        for argument in callArguments:
-            case argument.kind
-            of argPositional: arguments.add(argument.value.accept(self))
-            of argKeyword: keywords.add((argument.name, argument.value.accept(self)))
-            of argStar:
-                arguments.add(self.iterableItems(argument.value.accept(self), location))
-            of argStarStar:
-                let mapping = argument.value.accept(self)
-                if mapping.kind != vkDict:
-                    self.normalizeError("TypeError", "argument after ** must be a dict", location)
-                for key, item in mapping.dictValue:
-                    keywords.add((originalKey(key), item))
+        if receiver.kind == vkGenerator:
+            if keywords.len > 0:
+                self.normalizeError("TypeError", attribute.attribute &
+                                    "() does not accept keyword arguments", location)
+            return self.callGeneratorMethod(receiver, attribute.attribute, arguments, location)
         if receiver.kind in {vkList, vkDict, vkString, vkTuple, vkSet}:
             if keywords.len > 0:
                 self.normalizeError("TypeError", attribute.attribute &
                                     "() does not accept keyword arguments", location)
+            var receiverCopy = receiver
             try:
-                return callMethod(receiver, attribute.attribute, arguments)
+                return callMethod(receiverCopy, attribute.attribute, arguments)
             except ValueError as error:
                 self.rethrow(error, self.currentLocation(attribute))
         let callable = self.getAttribute(receiver, attribute.attribute,
@@ -1628,34 +1915,39 @@ method visitCallExpr*(self: Interpreter, expr: CallExpr): Value =
                 return self.executeFunction(bound.function.functionValue, arguments,
                                             keywords, location, bound.receiver)
         return self.invoke(callable, arguments, keywords, location)
-    var directArguments = expr.argumentList
-    if directArguments.len == 0:
-        for argument in expr.arguments:
-            directArguments.add(CallArgument(kind: argPositional, value: argument))
-        for keyword in expr.keywordArguments:
-            directArguments.add(CallArgument(kind: argKeyword, name: keyword.name,
-                                             value: keyword.value))
-    for argument in directArguments:
-        case argument.kind
-        of argPositional: arguments.add(argument.value.accept(self))
-        of argKeyword: keywords.add((argument.name, argument.value.accept(self)))
-        of argStar: arguments.add(self.iterableItems(argument.value.accept(self), location))
-        of argStarStar:
-            let mapping = argument.value.accept(self)
-            if mapping.kind != vkDict:
-                self.normalizeError("TypeError", "argument after ** must be a dict", location)
-            for key, item in mapping.dictValue:
-                keywords.add((originalKey(key), item))
     let callee = expr.callee.accept(self)
-    var resultValue: Value
     try:
-        resultValue = self.invoke(callee, arguments, keywords, location)
+        return self.invoke(callee, arguments, keywords, location)
     except ValueError as error:
         self.rethrow(error, location)
     except Defect as defect:
         self.normalizeError("RuntimeError", defect.msg, location)
-    resultValue
+    noneValue()
 
+method visitCallExpr*(self: Interpreter, expr: CallExpr): Value =
+    let location = self.currentLocation(expr)
+    var arguments: seq[Value] = @[]
+    var keywords: seq[tuple[name: string, value: Value]] = @[]
+    var callArguments = expr.argumentList
+    if callArguments.len == 0:
+        for argument in expr.arguments:
+            callArguments.add(CallArgument(kind: argPositional, value: argument))
+        for keyword in expr.keywordArguments:
+            callArguments.add(CallArgument(kind: argKeyword, name: keyword.name,
+                                           value: keyword.value))
+    ## `super()` is the language's zero-argument super proxy expression; it
+    ## must not dispatch as a call on the base class instance it produces.
+    if expr.callee of IdentifierExpr and IdentifierExpr(expr.callee).name == "super":
+        if callArguments.len != 0:
+            self.normalizeError("TypeError", "super() does not accept arguments", location)
+        return expr.callee.accept(self)
+    if expr.callee of AttributeExpr:
+        let attribute = AttributeExpr(expr.callee)
+        let receiver = attribute.objectExpr.accept(self)
+        self.expandCallArguments(callArguments, arguments, keywords, location)
+        return self.performCall(expr, receiver, true, arguments, keywords, location)
+    self.expandCallArguments(callArguments, arguments, keywords, location)
+    self.performCall(expr, noneValue(), false, arguments, keywords, location)
 method visitLambdaExpr*(self: Interpreter, expr: LambdaExpr): Value =
     let functionExpr = FunctionExpr(name: "<lambda>", parameters: expr.parameters,
                                     body: @[Expr(ReturnExpr(value: expr.body))])
@@ -1753,6 +2045,756 @@ method visitTypeDefExpr*(self: Interpreter, expr: TypeDefExpr): Value =
 
 method visitImportExpr*(self: Interpreter, expr: ImportExpr): Value =
     self.executeImport(expr, self.currentLocation(expr))
+
+# ---- generators and comprehensions ------------------------------------------
+#
+# A generator function is detected at declaration time by scanning its body
+# for `yield` / `yield from`. Calling it returns a `vkGenerator` value without
+# running the body. Resuming runs the body through the CPS interpreter below:
+# `yield` suspends by raising `YieldSignal` carrying the continuation of the
+# rest of the body; `next()`/`send()` calls that continuation with the sent
+# value. Nothing is collected eagerly.
+proc containsYieldExpr(expr: Expr): bool
+
+proc containsYieldList(statements: seq[Expr]): bool =
+    for statement in statements:
+        if containsYieldExpr(statement):
+            return true
+
+proc containsYieldExpr(expr: Expr): bool =
+    if expr.isNil:
+        return false
+    case nodeKind(expr)
+    of "YieldExpr": return true
+    of "FunctionExpr", "LambdaExpr", "ClassExpr":
+        ## a nested function/class is a separate scope; its yields are its own
+        return false
+    of "BinaryExpr":
+        let node = BinaryExpr(expr)
+        return containsYieldExpr(node.left) or containsYieldExpr(node.right)
+    of "UnaryExpr": return containsYieldExpr(UnaryExpr(expr).operand)
+    of "CompareExpr":
+        for operand in CompareExpr(expr).operands:
+            if containsYieldExpr(operand): return true
+        return false
+    of "TernaryExpr":
+        let node = TernaryExpr(expr)
+        return containsYieldExpr(node.condition) or containsYieldExpr(node.thenExpr) or
+               containsYieldExpr(node.elseExpr)
+    of "AssignmentExpr":
+        let node = AssignmentExpr(expr)
+        return containsYieldExpr(node.value) or containsYieldExpr(node.target)
+    of "CallExpr":
+        let call = CallExpr(expr)
+        if containsYieldExpr(call.callee): return true
+        for argument in call.argumentList:
+            if containsYieldExpr(argument.value): return true
+        return false
+    of "ListExpr": return containsYieldList(ListExpr(expr).elements)
+    of "TupleExpr": return containsYieldList(TupleExpr(expr).elements)
+    of "SetExpr": return containsYieldList(SetExpr(expr).elements)
+    of "DictExpr":
+        let node = DictExpr(expr)
+        return containsYieldList(node.keys) or containsYieldList(node.values)
+    of "FStringExpr": return containsYieldList(FStringExpr(expr).parts)
+    of "IndexExpr":
+        let node = IndexExpr(expr)
+        return containsYieldExpr(node.objectExpr) or containsYieldExpr(node.index)
+    of "SliceExpr":
+        let node = SliceExpr(expr)
+        return containsYieldExpr(node.objectExpr) or containsYieldExpr(node.start) or
+               containsYieldExpr(node.stop) or containsYieldExpr(node.step)
+    of "AttributeExpr": return containsYieldExpr(AttributeExpr(expr).objectExpr)
+    of "BlockExpr": return containsYieldList(BlockExpr(expr).statements)
+    of "IfExpr":
+        let node = IfExpr(expr)
+        if containsYieldExpr(node.condition) or containsYieldList(node.thenBranch):
+            return true
+        for branch in node.elifBranches:
+            if containsYieldExpr(branch.condition) or containsYieldList(branch.body):
+                return true
+        return containsYieldList(node.elseBranch)
+    of "WhileExpr":
+        let node = WhileExpr(expr)
+        return containsYieldExpr(node.condition) or containsYieldList(node.body) or
+               containsYieldList(node.elseBody)
+    of "ForExpr":
+        let node = ForExpr(expr)
+        return containsYieldExpr(node.iterable) or containsYieldExpr(node.targetExpr) or
+               containsYieldList(node.body) or containsYieldList(node.elseBody)
+    of "ReturnExpr":
+        let node = ReturnExpr(expr)
+        return node.value != nil and containsYieldExpr(node.value)
+    of "RaiseExpr":
+        let node = RaiseExpr(expr)
+        return node.argument != nil and containsYieldExpr(node.argument)
+    of "TryExpr":
+        let node = TryExpr(expr)
+        if containsYieldList(node.tryBody) or containsYieldList(node.elseBody) or
+           containsYieldList(node.finallyBody):
+            return true
+        for clause in node.exceptClauses:
+            if containsYieldList(clause.body): return true
+        return false
+    of "SwitchExpr":
+        let node = SwitchExpr(expr)
+        if containsYieldExpr(node.controllingExpr): return true
+        for clause in node.clauses:
+            if clause.caseValue != nil and containsYieldExpr(clause.caseValue):
+                return true
+            if containsYieldList(clause.body): return true
+        return false
+    of "ComprehensionExpr":
+        let node = ComprehensionExpr(expr)
+        if containsYieldExpr(node.elementExpr) or containsYieldExpr(node.valueExpr):
+            return true
+        for clause in node.clauses:
+            if containsYieldExpr(clause.iterable) or containsYieldExpr(clause.condition):
+                return true
+        return false
+    else: return false
+
+proc bodyContainsYield(body: seq[Expr]): bool = containsYieldList(body)
+
+proc functionBody(function: FunctionObj): seq[Expr] =
+    for statement in function.body:
+        let expression = Expr(statement)
+        if not expression.isNil:
+            result.add(expression)
+
+proc newGenerator*(self: Interpreter, function: FunctionObj,
+                   environment: Environment): Value =
+    let state = GenState(function: function, body: functionBody(function),
+                         environment: environment, returnValue: noneValue())
+    generatorValue(GeneratorObj(state: cast[RootRef](state), name: function.name))
+
+# ---- statements in CPS -------------------------------------------------------
+
+proc execBlockCps(self: Interpreter, state: GenState, statements: seq[Expr],
+                  start: int, k: GeneratorCont): Value =
+    if start >= statements.len:
+        return k(noneValue())
+    let statement = statements[start]
+    self.execStmtCps(state, statement, proc(v: Value): Value =
+        self.execBlockCps(state, statements, start + 1, k))
+
+proc execWhileCps(self: Interpreter, state: GenState, node: WhileExpr,
+                  k: GeneratorCont): Value =
+    var step: GeneratorCont
+    step = proc(_: Value): Value =
+        if not truthy(node.condition.accept(self)):
+            if node.elseBody.len > 0:
+                return self.execBlockCps(state, node.elseBody, 0, k)
+            return k(noneValue())
+        try:
+            return self.execBlockCps(state, node.body, 0, step)
+        except ContinueSignal:
+            return step(noneValue())
+        except BreakSignal:
+            return k(noneValue())
+    step(noneValue())
+
+proc execForCps(self: Interpreter, state: GenState, node: ForExpr,
+                k: GeneratorCont): Value =
+    let iterable = node.iterable.accept(self)
+    if iterable.kind == vkGenerator:
+        var step: GeneratorCont
+        step = proc(_: Value): Value =
+            let produced = self.nextGenerator(iterable, noneValue())
+            if not produced.hasValue:
+                if node.elseBody.len > 0:
+                    return self.execBlockCps(state, node.elseBody, 0, k)
+                return k(noneValue())
+            let item = produced.value
+            if node.targetExpr != nil:
+                self.assignTarget(node.targetExpr, item, self.currentLocation(node))
+            else:
+                state.environment.define(node.target, item)
+            try:
+                return self.execBlockCps(state, node.body, 0, step)
+            except ContinueSignal:
+                return step(noneValue())
+            except BreakSignal:
+                return k(noneValue())
+        return step(noneValue())
+    let items = self.iterableItems(iterable, self.currentLocation(node))
+    var index = 0
+    var step: GeneratorCont
+    step = proc(_: Value): Value =
+        if index >= items.len:
+            if node.elseBody.len > 0:
+                return self.execBlockCps(state, node.elseBody, 0, k)
+            return k(noneValue())
+        let item = items[index]
+        inc index
+        if node.targetExpr != nil:
+            self.assignTarget(node.targetExpr, item, self.currentLocation(node))
+        else:
+            state.environment.define(node.target, item)
+        try:
+            return self.execBlockCps(state, node.body, 0, step)
+        except ContinueSignal:
+            return step(noneValue())
+        except BreakSignal:
+            return k(noneValue())
+    step(noneValue())
+
+
+proc execTryCps(self: Interpreter, state: GenState, node: TryExpr,
+                k: GeneratorCont): Value =
+    let handlerIndex = state.handlers.len
+    let handler = TryHandler(clauses: node.exceptClauses,
+                             finallyBody: node.finallyBody, continuation: k)
+    let bodyDone: GeneratorCont = proc(v: Value): Value =
+        ## normal completion: run else then finally, then continue after try
+        if state.handlers.len > handlerIndex:
+            state.handlers.setLen(handlerIndex)
+        var resultValue = v
+        if node.elseBody.len > 0:
+            resultValue = self.execBlockCps(state, node.elseBody, 0,
+                                            proc(_: Value): Value = resultValue)
+        if node.finallyBody.len > 0:
+            return self.execBlockCps(state, node.finallyBody, 0, k)
+        k(resultValue)
+    state.handlers.add(handler)
+    try:
+        return self.execBlockCps(state, node.tryBody, 0, bodyDone)
+    except ThrowSignal as thrown:
+        if state.handlers.len <= handlerIndex:
+            raise thrown
+        state.handlers.setLen(handlerIndex)
+        for clauseValue in node.exceptClauses:
+            let clause = clauseValue
+            if self.valueMatchesException(thrown.value, clause.exceptionName):
+                if clause.alias.len > 0:
+                    state.environment.define(clause.alias, thrown.value)
+                let alias = clause.alias
+                let afterClause: GeneratorCont = proc(v: Value): Value =
+                    if alias.len > 0:
+                        state.environment.values.del(alias)
+                    if node.finallyBody.len > 0:
+                        return self.execBlockCps(state, node.finallyBody, 0, k)
+                    k(v)
+                return self.execBlockCps(state, clause.body, 0, afterClause)
+        if node.finallyBody.len > 0:
+            discard self.execBlockCps(state, node.finallyBody, 0,
+                                      proc(_: Value): Value = noneValue())
+        raise thrown
+    except BreakSignal, ContinueSignal, ReturnSignal:
+        if state.handlers.len > handlerIndex:
+            state.handlers.setLen(handlerIndex)
+        if node.finallyBody.len > 0:
+            discard self.execBlockCps(state, node.finallyBody, 0,
+                                      proc(_: Value): Value = noneValue())
+        raise
+
+proc handleResumeThrow(self: Interpreter, state: GenState,
+                       thrown: ThrowSignal): Value =
+    ## An exception escaped from a *resumed* continuation (after a yield).
+    ## Give the innermost pending `try` a chance to handle it; if none does,
+    ## re-raise so the generator finishes with that exception.
+    while state.handlers.len > 0:
+        let handler = state.handlers.pop()
+        for clauseValue in handler.clauses:
+            let clause = clauseValue
+            if self.valueMatchesException(thrown.value, clause.exceptionName):
+                if clause.alias.len > 0:
+                    state.environment.define(clause.alias, thrown.value)
+                let alias = clause.alias
+                let afterClause: GeneratorCont = proc(v: Value): Value =
+                    if alias.len > 0:
+                        state.environment.values.del(alias)
+                    if handler.finallyBody.len > 0:
+                        return self.execBlockCps(state, handler.finallyBody, 0,
+                                                 handler.continuation)
+                    handler.continuation(v)
+                return self.execBlockCps(state, clause.body, 0, afterClause)
+        if handler.finallyBody.len > 0:
+            discard self.execBlockCps(state, handler.finallyBody, 0,
+                                      proc(_: Value): Value = noneValue())
+    raise thrown
+
+proc execStmtCps(self: Interpreter, state: GenState, stmt: Expr,
+                 k: GeneratorCont): Value =
+    case nodeKind(stmt)
+    of "ReturnExpr":
+        let node = ReturnExpr(stmt)
+        if node.value == nil:
+            raise ReturnSignal(value: noneValue())
+        return self.evalCps(state, node.value, proc(v: Value): Value =
+            raise ReturnSignal(value: v))
+    of "BreakExpr":
+        raise BreakSignal()
+    of "ContinueExpr":
+        raise ContinueSignal()
+    of "IfExpr":
+        let node = IfExpr(stmt)
+        return self.evalCps(state, node.condition, proc(conditionValue: Value): Value =
+            if truthy(conditionValue):
+                return self.execBlockCps(state, node.thenBranch, 0, k)
+            for branch in node.elifBranches:
+                if truthy(branch.condition.accept(self)):
+                    return self.execBlockCps(state, branch.body, 0, k)
+            if node.elseBranch.len > 0:
+                return self.execBlockCps(state, node.elseBranch, 0, k)
+            k(noneValue()))
+    of "WhileExpr":
+        return self.execWhileCps(state, WhileExpr(stmt), k)
+    of "ForExpr":
+        return self.execForCps(state, ForExpr(stmt), k)
+    of "TryExpr":
+        return self.execTryCps(state, TryExpr(stmt), k)
+    of "SwitchExpr":
+        let node = SwitchExpr(stmt)
+        return self.evalCps(state, node.controllingExpr, proc(switchValue: Value): Value =
+            var startIndex = -1
+            var defaultIndex = -1
+            for index, clause in node.clauses:
+                if clause.isDefault:
+                    defaultIndex = index
+                elif startIndex < 0:
+                    let caseValue = clause.caseValue.accept(self)
+                    if self.evaluateComparison(TokenKind.EqEq, switchValue, caseValue,
+                                               self.currentLocation(clause.caseValue)):
+                        startIndex = index
+            if startIndex < 0:
+                startIndex = defaultIndex
+            if startIndex < 0:
+                return k(noneValue())
+            var runClauses: proc(index: int): Value {.closure.}
+            runClauses = proc(index: int): Value =
+                if index >= node.clauses.len:
+                    return k(noneValue())
+                try:
+                    return self.execBlockCps(state, node.clauses[index].body, 0,
+                        proc(_: Value): Value = runClauses(index + 1))
+                except BreakSignal:
+                    return k(noneValue())
+            runClauses(startIndex))
+    of "GlobalExpr":
+        for name in GlobalExpr(stmt).names:
+            state.environment.declareGlobal(name)
+        return k(noneValue())
+    of "NonlocalExpr":
+        for name in NonlocalExpr(stmt).names:
+            state.environment.declareNonlocal(name)
+        return k(noneValue())
+    of "PassExpr":
+        return k(noneValue())
+    else:
+        return self.evalCps(state, stmt, k)
+
+# ---- expressions in CPS ------------------------------------------------------
+
+proc yieldFromCps(self: Interpreter, state: GenState, iterableValue: Value,
+                  k: GeneratorCont): Value =
+    if iterableValue.kind == vkGenerator:
+        proc pump(sent: Value): Value =
+            let produced = self.nextGenerator(iterableValue, sent)
+            if not produced.hasValue:
+                let subState = cast[GenState](iterableValue.generatorValue.state)
+                return k(subState.returnValue)
+            raise YieldSignal(yielded: produced.value, cont: pump)
+        return pump(noneValue())
+    let items = self.iterableItems(iterableValue, self.currentLocation(nil))
+    proc step(index: int): Value =
+        if index >= items.len:
+            return k(noneValue())
+        raise YieldSignal(yielded: items[index],
+                          cont: proc(nextSent: Value): Value = step(index + 1))
+    step(0)
+
+proc evalCps(self: Interpreter, state: GenState, expr: Expr,
+             k: GeneratorCont): Value =
+    if expr.isNil:
+        return k(noneValue())
+    if not containsYieldExpr(expr):
+        return k(expr.accept(self))
+    case nodeKind(expr)
+    of "YieldExpr":
+        let node = YieldExpr(expr)
+        if node.value == nil:
+            raise YieldSignal(yielded: noneValue(), cont: k)
+        return self.evalCps(state, node.value, proc(yieldedValue: Value): Value =
+            if node.isFrom:
+                self.yieldFromCps(state, yieldedValue, k)
+            else:
+                raise YieldSignal(yielded: yieldedValue, cont: k))
+    of "AssignmentExpr":
+        let node = AssignmentExpr(expr)
+        let location = self.currentLocation(node)
+        if node.operatorKind.kind != Assign and node.operatorKind.kind != Eof:
+            let operatorKind = binaryOperatorFor(node.operatorKind.kind)
+            let targetExpr = if node.target != nil: node.target
+                             else: ExprDef(IdentifierExpr(name: node.name))
+            let current = Expr(targetExpr).accept(self)
+            return self.evalCps(state, node.value, proc(right: Value): Value =
+                let computed = self.evalBinary(operatorKind, current, right, location)
+                k(self.finishAssignment(node, computed, location)))
+        return self.evalCps(state, node.value, proc(value: Value): Value =
+            k(self.finishAssignment(node, value, location)))
+    of "BinaryExpr":
+        let node = BinaryExpr(expr)
+        return self.evalCps(state, node.left, proc(left: Value): Value =
+            self.evalCps(state, node.right, proc(right: Value): Value =
+                k(self.evalBinary(node.opr.kind, left, right,
+                                  self.currentLocation(node)))))
+    of "UnaryExpr":
+        let node = UnaryExpr(expr)
+        return self.evalCps(state, node.operand, proc(operand: Value): Value =
+            k(self.evalUnary(node.opr.kind, operand, self.currentLocation(node))))
+    of "CompareExpr":
+        let node = CompareExpr(expr)
+        proc compareAt(index: int, left: Value): Value =
+            let right = node.operands[index + 1].accept(self)
+            let ok = self.evaluateComparison(node.operators[index].kind, left, right,
+                                             self.currentLocation(node))
+            if not ok:
+                return k(boolValue(false))
+            if index + 1 == node.operators.len:
+                return k(boolValue(true))
+            compareAt(index + 1, right)
+        return self.evalCps(state, node.operands[0], proc(first: Value): Value =
+            compareAt(0, first))
+    of "TernaryExpr":
+        let node = TernaryExpr(expr)
+        return self.evalCps(state, node.condition, proc(conditionValue: Value): Value =
+            if truthy(conditionValue):
+                self.evalCps(state, node.thenExpr, k)
+            else:
+                self.evalCps(state, node.elseExpr, k))
+    of "CallExpr":
+        let node = CallExpr(expr)
+        let location = self.currentLocation(node)
+        if node.callee of AttributeExpr:
+            let attribute = AttributeExpr(node.callee)
+            return self.evalCps(state, attribute.objectExpr, proc(receiver: Value): Value =
+                self.evalCallArguments(node, 0, @[], @[],
+                    proc(arguments: seq[Value],
+                         keywords: seq[tuple[name: string, value: Value]]): Value =
+                        k(self.performCall(node, receiver, true, arguments, keywords, location))))
+        return self.evalCps(state, node.callee, proc(callee: Value): Value =
+            self.evalCallArguments(node, 0, @[], @[],
+                proc(arguments: seq[Value],
+                     keywords: seq[tuple[name: string, value: Value]]): Value =
+                    k(self.performCall(node, noneValue(), false, arguments, keywords, location))))
+    of "ListExpr":
+        return self.evalExprList(ListExpr(expr).elements, 0, @[],
+            proc(items: seq[Value]): Value = k(listValue(items)))
+    of "TupleExpr":
+        return self.evalExprList(TupleExpr(expr).elements, 0, @[],
+            proc(items: seq[Value]): Value = k(tupleValue(items)))
+    of "SetExpr":
+        return self.evalExprList(SetExpr(expr).elements, 0, @[],
+            proc(items: seq[Value]): Value = k(setValue(uniqueValues(items))))
+    of "DictExpr":
+        let node = DictExpr(expr)
+        proc entriesAt(index: int, keys: seq[Value], values: seq[Value]): Value =
+            if index >= node.keys.len:
+                var table = initOrderedTable[string, Value]()
+                var originals = initTable[string, Value]()
+                for position, key in keys:
+                    if not isHashable(key):
+                        self.normalizeError("TypeError", "unhashable type: '" &
+                                            typeName(key) & "'",
+                                            self.currentLocation(node.keys[position]))
+                    let encoded = hashKey(key)
+                    table[encoded] = values[position]
+                    originals[encoded] = key
+                var dictionary = dictValue(table)
+                dictionary.dictData.originals = originals
+                return k(dictionary)
+            return self.evalCps(state, node.keys[index], proc(key: Value): Value =
+                self.evalCps(state, node.values[index], proc(value: Value): Value =
+                    entriesAt(index + 1, keys & @[key], values & @[value])))
+        return entriesAt(0, @[], @[])
+    of "FStringExpr":
+        return self.evalExprList(FStringExpr(expr).parts, 0, @[],
+            proc(items: seq[Value]): Value =
+                var text = ""
+                for item in items:
+                    text.add(valueToString(item))
+                k(stringValue(text)))
+    of "IndexExpr":
+        let node = IndexExpr(expr)
+        return self.evalCps(state, node.objectExpr, proc(objectValue: Value): Value =
+            self.evalCps(state, node.index, proc(indexValue: Value): Value =
+                k(self.evaluateIndex(node, objectValue, indexValue,
+                                     self.currentLocation(node)))))
+    of "SliceExpr":
+        let node = SliceExpr(expr)
+        return self.evalCps(state, node.objectExpr, proc(objectValue: Value): Value =
+            k(self.evaluateSlice(node, objectValue, self.currentLocation(node))))
+    of "AttributeExpr":
+        let node = AttributeExpr(expr)
+        return self.evalCps(state, node.objectExpr, proc(objectValue: Value): Value =
+            k(self.getAttribute(objectValue, node.attribute, self.currentLocation(node))))
+    of "BlockExpr":
+        return self.execBlockCps(state, BlockExpr(expr).statements, 0, k)
+    of "AwaitExpr":
+        return self.evalCps(state, AwaitExpr(expr).value, k)
+    of "RaiseExpr":
+        let node = RaiseExpr(expr)
+        if node.argument == nil:
+            return k(expr.accept(self))
+        return self.evalCps(state, node.argument, proc(argumentValue: Value): Value =
+            raise ThrowSignal(value: argumentValue, location: self.currentLocation(node)))
+    else:
+        return k(expr.accept(self))
+
+# ---- generator driver --------------------------------------------------------
+
+proc finishGenerator(gen: GeneratorObj, state: GenState, returnValue: Value) =
+    gen.exhausted = true
+    state.finished = true
+    state.returnValue = returnValue
+
+proc nextGenerator*(self: Interpreter, generator: Value,
+                    sent: Value): tuple[hasValue: bool, value: Value] =
+    ## Resumes `generator` with `sent` (the value of the suspended `yield`
+    ## expression) and returns the next yielded value, or `hasValue = false`
+    ## once the generator is exhausted.
+    if generator.kind != vkGenerator:
+        self.normalizeError("TypeError", "'" & typeName(generator) &
+                            "' object is not a generator", self.currentLocation(nil))
+    let gen = generator.generatorValue
+    let state = cast[GenState](gen.state)
+    if gen.exhausted or state.finished:
+        return (false, noneValue())
+    if state.running:
+        self.normalizeError("ValueError", "generator already executing",
+                            self.currentLocation(nil))
+    state.running = true
+    let savedEnvironment = self.environment
+    let savedFunction = self.currentFunction
+    let savedClass = self.currentClass
+    let savedCallDepth = self.callDepth
+    self.environment = state.environment
+    self.currentFunction = state.function
+    self.currentClass = noneValue()
+    if state.function.isMethod and state.function.ownerClass.kind == vkClass:
+        self.currentClass = state.function.ownerClass
+    inc self.callDepth
+    var produced: tuple[hasValue: bool, value: Value] = (false, noneValue())
+    var pendingError: ref CatchableError = nil
+    try:
+        try:
+            if not state.started:
+                state.started = true
+                ## the first resume starts at the first statement; a value sent
+                ## before the first yield is ignored
+                state.cont = proc(_: Value): Value = noneValue()
+                let initial: GeneratorCont = proc(_: Value): Value =
+                    self.execBlockCps(state, state.body, 0,
+                        proc(v: Value): Value = v)
+                discard initial(noneValue())
+            else:
+                discard state.cont(sent)
+        except YieldSignal as yielded:
+            produced = (true, yielded.yielded)
+            state.cont = yielded.cont
+        except ReturnSignal as returned:
+            finishGenerator(gen, state, returned.value)
+        except ThrowSignal as thrown:
+            pendingError = self.errorFromThrow(thrown)
+        except ThmError as thrown:
+            pendingError = thrown
+        except Defect as defect:
+            let wrapped = newThmError("RuntimeError", defect.msg, state.function.source)
+            self.attachTrace(wrapped)
+            pendingError = wrapped
+    finally:
+        self.callDepth = savedCallDepth
+        self.environment = savedEnvironment
+        self.currentFunction = savedFunction
+        self.currentClass = savedClass
+        state.running = false
+    if pendingError != nil:
+        if state.handlers.len > 0:
+            try:
+                try:
+                    discard self.handleResumeThrow(state, ThrowSignal(pendingError))
+                except YieldSignal as yielded:
+                    produced = (true, yielded.yielded)
+                    state.cont = yielded.cont
+                except ReturnSignal as returned:
+                    finishGenerator(gen, state, returned.value)
+                except ThrowSignal as again:
+                    finishGenerator(gen, state, noneValue())
+                    raise again
+                except CatchableError as again:
+                    finishGenerator(gen, state, noneValue())
+                    raise again
+                return produced
+            except CatchableError:
+                raise
+        finishGenerator(gen, state, noneValue())
+        raise pendingError
+    produced
+
+proc callGeneratorMethod(self: Interpreter, receiver: Value, name: string,
+                         arguments: seq[Value], location: SourceLocation): Value =
+    let gen = receiver.generatorValue
+    let state = cast[GenState](gen.state)
+    case name
+    of "next", "__next__":
+        if arguments.len != 0:
+            self.normalizeError("TypeError", name & "() takes no arguments", location)
+        let produced = self.nextGenerator(receiver, noneValue())
+        if not produced.hasValue:
+            self.normalizeError("StopIteration", "", location)
+        return produced.value
+    of "send":
+        if arguments.len != 1:
+            self.normalizeError("TypeError", "send() takes exactly one argument", location)
+        if not state.started:
+            if arguments[0].kind != vkNone:
+                self.normalizeError("TypeError",
+                                    "can't send non-None value to a just-started generator",
+                                    location)
+            let produced = self.nextGenerator(receiver, noneValue())
+            if not produced.hasValue:
+                self.normalizeError("StopIteration", "", location)
+            return produced.value
+        let produced = self.nextGenerator(receiver, arguments[0])
+        if not produced.hasValue:
+            self.normalizeError("StopIteration", "", location)
+        return produced.value
+    of "close":
+        if arguments.len != 0:
+            self.normalizeError("TypeError", "close() takes no arguments", location)
+        if not gen.exhausted:
+            gen.exhausted = true
+            state.finished = true
+            while state.handlers.len > 0:
+                let handler = state.handlers.pop()
+                if handler.finallyBody.len > 0:
+                    let savedEnvironment = self.environment
+                    self.environment = state.environment
+                    try:
+                        discard self.execBlockCps(state, handler.finallyBody, 0,
+                                                  proc(_: Value): Value = noneValue())
+                    finally:
+                        self.environment = savedEnvironment
+        return noneValue()
+    of "__iter__":
+        return receiver
+    else:
+        self.normalizeError("AttributeError", "'generator' object has no attribute '" &
+                            name & "'", location)
+
+# ---- comprehensions ----------------------------------------------------------
+
+proc runComprehensionClauses(self: Interpreter, comprehension: ComprehensionExpr,
+                             clauseIndex: int, environment: Environment,
+                             emit: proc(): Value): Value =
+    ## Evaluates the clauses left to right, defining each target in the
+    ## comprehension's own scope (never leaking into the enclosing one).
+    if clauseIndex >= comprehension.clauses.len:
+        return emit()
+    let clause = comprehension.clauses[clauseIndex]
+    if clause.condition != nil:
+        let saved = self.environment
+        self.environment = environment
+        try:
+            if not truthy(clause.condition.accept(self)):
+                return noneValue()
+        finally:
+            self.environment = saved
+        return self.runComprehensionClauses(comprehension, clauseIndex + 1,
+                                            environment, emit)
+    let saved = self.environment
+    self.environment = environment
+    var items: seq[Value]
+    try:
+        let iterableValue = clause.iterable.accept(self)
+        items = self.iterableItems(iterableValue, self.currentLocation(clause.iterable))
+    finally:
+        self.environment = saved
+    for item in items:
+        if clause.targetExpr != nil:
+            self.assignTarget(clause.targetExpr, item, self.currentLocation(clause.iterable))
+        else:
+            environment.define(clause.target, item)
+        discard self.runComprehensionClauses(comprehension, clauseIndex + 1,
+                                             environment, emit)
+    noneValue()
+
+proc evaluateComprehension(self: Interpreter, expr: ComprehensionExpr): Value =
+    let saved = self.environment
+    let comprehensionEnvironment = newEnvironment(saved)
+    self.environment = comprehensionEnvironment
+    try:
+        case expr.kind
+        of ckList:
+            var items: seq[Value] = @[]
+            discard self.runComprehensionClauses(expr, 0, comprehensionEnvironment,
+                proc(): Value =
+                    items.add(expr.elementExpr.accept(self))
+                    noneValue())
+            return listValue(items)
+        of ckSet:
+            var items: seq[Value] = @[]
+            discard self.runComprehensionClauses(expr, 0, comprehensionEnvironment,
+                proc(): Value =
+                    items.add(expr.elementExpr.accept(self))
+                    noneValue())
+            return setValue(uniqueValues(items))
+        of ckDict:
+            var keys: seq[Value] = @[]
+            var values: seq[Value] = @[]
+            discard self.runComprehensionClauses(expr, 0, comprehensionEnvironment,
+                proc(): Value =
+                    keys.add(expr.elementExpr.accept(self))
+                    values.add(expr.valueExpr.accept(self))
+                    noneValue())
+            var table = initOrderedTable[string, Value]()
+            var originals = initTable[string, Value]()
+            for position, key in keys:
+                if not isHashable(key):
+                    self.normalizeError("TypeError", "unhashable type: '" &
+                                        typeName(key) & "'",
+                                        self.currentLocation(expr))
+                let encoded = hashKey(key)
+                table[encoded] = values[position]
+                originals[encoded] = key
+            var dictionary = dictValue(table)
+            dictionary.dictData.originals = originals
+            return dictionary
+        of ckGenerator:
+            ## generator expression: build a generator function whose body is
+            ## the nested `for`/`if` clauses with `yield <element>` at the
+            ## innermost level. Nothing is evaluated until `next()` is called.
+            var body: seq[Expr] = @[Expr(YieldExpr(value: expr.elementExpr))]
+            for index in countdown(expr.clauses.len - 1, 0):
+                let clause = expr.clauses[index]
+                if clause.condition != nil:
+                    body = @[Expr(IfExpr(condition: clause.condition,
+                                         thenBranch: body))]
+                else:
+                    body = @[Expr(ForExpr(target: clause.target,
+                                          targetExpr: clause.targetExpr,
+                                          iterable: clause.iterable,
+                                          body: body))]
+            var bodyDefs: seq[ExprDef] = @[]
+            for statement in body:
+                bodyDefs.add(ExprDef(statement))
+            let generatorFunction = FunctionObj(name: "<genexpr>", body: bodyDefs,
+                                                isGenerator: true)
+            let state = GenState(function: generatorFunction, body: body,
+                                 environment: comprehensionEnvironment,
+                                 returnValue: noneValue())
+            let gen = GeneratorObj(state: cast[RootRef](state), name: "<genexpr>")
+            return generatorValue(gen)
+    finally:
+        self.environment = saved
+
+method visitComprehensionExpr*(self: Interpreter, expr: ComprehensionExpr): Value =
+    self.evaluateComprehension(expr)
+
+method visitYieldExpr*(self: Interpreter, expr: YieldExpr): Value =
+    self.normalizeError("SyntaxError", "'yield' outside function",
+                        self.currentLocation(expr))
 
 # ---- entry points -----------------------------------------------------------
 
@@ -1857,6 +2899,25 @@ proc getAttribute(self: Interpreter, objectValue: Value, attribute: string,
         if found.kind == vkFunction:
             return staticMethod(found)
         return found
+    of vkDict:
+        ## Built-in dict methods take precedence over same-named user keys.
+        if attribute in ["keys", "values", "items", "get", "setdefault",
+                         "update", "pop", "clear", "copy"]:
+            let receiver = objectValue
+            return nativeValue(NativeObj(name: "dict." & attribute,
+                fn: proc(interpreter: RootRef, arguments: seq[Value],
+                         keywords: seq[tuple[name: string, value: Value]]): Value =
+                    if keywords.len > 0:
+                        raise newException(ValueError, attribute &
+                            "() does not accept keyword arguments")
+                    var receiverCopy = receiver
+                    callMethod(receiverCopy, attribute, arguments)))
+        ## Other names fall back to string dictionary keys.
+        let found = dictLookup(objectValue, stringValue(attribute))
+        if found.found:
+            return found.value
+        self.normalizeError("AttributeError", "dictionary has no key '" &
+                            attribute & "'", location)
     else:
         self.normalizeError("AttributeError", "'" & typeName(objectValue) &
                             "' object has no attribute '" & attribute & "'", location)
@@ -1872,18 +2933,27 @@ proc resolveModulePath(self: Interpreter, moduleName: string, level: int,
     var relativeLevel = level
     if relativeLevel > 0:
         var directory = currentDirectory
+        if splitFile(self.filePath).name != "__init__" and
+                not fileExists(directory / "__init__.thm"):
+            self.normalizeError("ImportError", "relative import outside a package",
+                                location)
         for ignored in 1 ..< relativeLevel:
             directory = parentDir(directory)
+            if not fileExists(directory / "__init__.thm"):
+                self.normalizeError("ImportError", "relative import goes beyond the top-level package",
+                                    location)
         return self.loader.resolveRelative(name, directory)
     self.loader.resolve(name, currentDirectory)
 
 proc loadModule(self: Interpreter, path: string, moduleName: string,
                 location: SourceLocation): Value =
-    if path in self.modules:
-        return self.modules[path]
     if path in self.loading:
         self.normalizeError("ImportError", "circular import of module '" & moduleName & "'",
                             location)
+    if path in self.modules:
+        return self.modules[path]
+    if path.len == 0:
+        self.normalizeError("ImportError", "cannot resolve module '" & moduleName & "'", location)
     var source: string
     try:
         source = readFile(path)
@@ -1893,23 +2963,28 @@ proc loadModule(self: Interpreter, path: string, moduleName: string,
     var lexer = newLexer(source, path)
     var parser = newParser(lexer.tokenize(), path)
     let programs = parser.parse()
+    semantic.validate(programs, path, source)
     let savedEnvironment = self.environment
     let savedFile = self.filePath
     let moduleEnvironment = newEnvironment(self.globals)
     var module = ModuleObj(name: moduleName, path: path,
                            namespace: initTable[string, Value]())
     let moduleValue = moduleValue(module)
-    self.modules[path] = moduleValue
     self.loading.add(path)
+    self.moduleStates[path] = 1
     self.environment = moduleEnvironment
     self.filePath = path
     try:
         discard self.executeSource(programs.statements, source)
-    except CatchableError:
+        self.modules[path] = moduleValue
+        self.moduleStates[path] = 2
+    except CatchableError as error:
         self.modules.del(path)
-        raise
+        self.moduleStates[path] = 3
+        raise error
     finally:
-        self.loading.setLen(self.loading.len - 1)
+        if self.loading.len > 0 and self.loading[^1] == path:
+            self.loading.setLen(self.loading.len - 1)
         self.environment = savedEnvironment
         self.filePath = savedFile
     for name, value in moduleEnvironment.values:
@@ -1920,32 +2995,96 @@ proc loadModule(self: Interpreter, path: string, moduleName: string,
 proc executeImport(self: Interpreter, expr: ImportExpr,
                    location: SourceLocation): Value =
     if expr.isFrom:
-        let path = self.resolveModulePath(expr.moduleName, expr.level, location)
-        let module = self.loadModule(path, expr.moduleName, location)
+        let isBuiltin = expr.level == 0 and
+                        expr.moduleName in self.builtinModules
+        let path = if isBuiltin: ""
+                   else: self.resolveModulePath(expr.moduleName, expr.level, location)
+        var module: Value
+        if isBuiltin:
+            module = self.builtinModules[expr.moduleName]
+        elif expr.moduleName.len == 0 and path.len > 0 and
+                absolutePath(self.filePath) == path and
+                splitFile(self.filePath).name == "__init__":
+            ## `from . import name` inside a package initializer refers to the
+            ## package currently being initialized. Re-entering loadModule()
+            ## here would incorrectly report a circular import of itself.
+            var namespace = initTable[string, Value]()
+            for name, value in self.environment.values:
+                if not name.startsWith("_"):
+                    namespace[name] = value
+            module = moduleValue(ModuleObj(name: expr.moduleName,
+                path: path, namespace: namespace))
+        else:
+            module = self.loadModule(path, expr.moduleName, location)
         for index, name in expr.names:
             if name == "*":
                 for key, value in module.moduleValue.namespace:
                     self.environment.define(key, value)
                 continue
-            if name notin module.moduleValue.namespace:
-                self.normalizeError("ImportError", "cannot import name '" & name &
-                                    "' from '" & expr.moduleName & "'", location)
             let alias =
                 if index < expr.aliases.len and expr.aliases[index].len >
                         0: expr.aliases[index]
                 else: name
-            self.environment.define(alias, module.moduleValue.namespace[name])
+            if name in module.moduleValue.namespace:
+                self.environment.define(alias, module.moduleValue.namespace[name])
+                continue
+            ## not a name defined by the module: try a submodule of the package
+            ## (`from pkg import mod` -> `pkg.mod`, `pkg/__init__.thm` or
+            ## `pkg/mod.thm`)
+            let subName =
+                if expr.moduleName.len > 0: expr.moduleName & "." & name
+                else: name
+            if expr.level == 0 and subName in self.builtinModules:
+                let subModule = self.builtinModules[subName]
+                self.environment.define(alias, subModule)
+                module.moduleValue.namespace[name] = subModule
+                continue
+            let subPath = self.resolveModulePath(subName, expr.level, location)
+            if subPath.len > 0:
+                let subModule = self.loadModule(subPath, subName, location)
+                self.environment.define(alias, subModule)
+                module.moduleValue.namespace[name] = subModule
+                continue
+            self.normalizeError("ImportError", "cannot import name '" & name &
+                                "' from '" & expr.moduleName & "'", location)
         return noneValue()
     var targets: seq[tuple[moduleName: string, alias: string]] = @[]
     targets.add((expr.moduleName, if expr.aliases.len > 0: expr.aliases[0] else: ""))
     for extra in expr.extraModules:
         targets.add(extra)
     for target in targets:
-        let path = self.resolveModulePath(target.moduleName, expr.level, location)
-        let module = self.loadModule(path, target.moduleName, location)
+        let parts = target.moduleName.split('.')
+        var module: Value
+        var rootModule = noneValue()
+        if parts.len > 1:
+            var parentModule = noneValue()
+            for index, part in parts:
+                let prefix = parts[0 .. index].join(".")
+                var childModule: Value
+                if expr.level == 0 and prefix in self.builtinModules:
+                    childModule = self.builtinModules[prefix]
+                else:
+                    let path = self.resolveModulePath(prefix, expr.level, location)
+                    childModule = self.loadModule(path, prefix, location)
+                if index == 0:
+                    rootModule = childModule
+                else:
+                    parentModule.moduleValue.namespace[part] = childModule
+                parentModule = childModule
+            module = parentModule
+        elif expr.level == 0 and target.moduleName in self.builtinModules:
+            module = self.builtinModules[target.moduleName]
+            rootModule = module
+        else:
+            let path = self.resolveModulePath(target.moduleName, expr.level, location)
+            module = self.loadModule(path, target.moduleName, location)
         var alias = target.alias
         if alias.len == 0:
-            alias = splitFile(target.moduleName).name
+            if parts.len > 1:
+                alias = parts[0]
+                module = rootModule
+            else:
+                alias = splitFile(target.moduleName).name
         self.environment.define(alias, module)
     noneValue()
 
@@ -1987,6 +3126,10 @@ proc assignAttribute*(self: Interpreter, objectValue: Value, name: string,
         objectValue.classValue.attrs[name] = newValue
     of vkModule:
         objectValue.moduleValue.namespace[name] = newValue
+    of vkDict:
+        if name.len == 0:
+            self.normalizeError("KeyError", "dictionary key is empty", location)
+        objectValue.dictValue[hashKey(stringValue(name))] = newValue
     else:
         self.normalizeError("AttributeError", "'" & typeName(objectValue) &
                             "' object attribute '" & name & "' is not writable", location)

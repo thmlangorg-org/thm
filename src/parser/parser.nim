@@ -54,6 +54,8 @@ proc parseTarget(self: var Parser): Expr
 proc parseSubscriptSuffix(self: var Parser, target: Expr): Expr
 proc parseSimpleStatement(self: var Parser): Expr
 proc parseTypeExpression(self: var Parser): string
+proc parseComprehension(self: var Parser, kind: ComprehensionKind,
+        element: Expr): Expr
 proc buildFString(self: var Parser, token: Token): Expr
 proc parseBraceLiteral(self: var Parser): Expr
 
@@ -181,21 +183,31 @@ proc parseLambdaExpression(self: var Parser): Expr =
     self.expect(TokenKind.Lambda, "Expected 'lambda'")
     var parameters: seq[Parameter] = @[]
     var seenKeywordOnly = false
+    var varargsSeen = false
+    var kwargsSeen = false
     while self.tok.kind != TokenKind.Colon and self.tok.kind != TokenKind.Eof:
-        if self.tok.kind == TokenKind.Mul:
+        if self.tok.kind in {TokenKind.Star, TokenKind.Mul}:
             self.advance()
-            var parameter = Parameter(name: self.parseName("Expected parameter after '*'"),
-                                      isVarargs: true)
-            parameters.add(parameter)
             seenKeywordOnly = true
-        elif self.tok.kind == TokenKind.StarStar:
+            if self.tok.kind in {TokenKind.Comma, TokenKind.Colon, TokenKind.Eof}:
+                ## bare `*`: keyword-only separator
+                discard
+            else:
+                if varargsSeen:
+                    self.raiseErrorWithCurrentToken("Duplicate '*args' parameter")
+                varargsSeen = true
+                parameters.add(Parameter(name: self.parseName("Expected parameter after '*'"),
+                                         isVarargs: true))
+        elif self.tok.kind in {TokenKind.StarStar, TokenKind.Power}:
             self.advance()
+            if kwargsSeen:
+                self.raiseErrorWithCurrentToken("Duplicate '**kwargs' parameter")
+            kwargsSeen = true
             parameters.add(Parameter(name: self.parseName("Expected parameter after '**'"),
                                      isKwargs: true))
-        elif self.tok.kind == TokenKind.Star:
-            self.advance()
-            seenKeywordOnly = true
         else:
+            if kwargsSeen:
+                self.raiseErrorWithCurrentToken("'**kwargs' must be the last parameter")
             var parameter = Parameter(name: self.parseName("Expected lambda parameter"))
             if self.match(TokenKind.Colon):
                 parameter.typeName = self.parseTypeExpression()
@@ -541,17 +553,19 @@ proc parseTypeExpression(self: var Parser): string =
     alternatives.join("|")
 
 proc parseParameter(self: var Parser): Parameter =
-    if self.tok.kind in {TokenKind.Mul, TokenKind.Star} and
-       self.tok.kind == TokenKind.Star:
+    if self.tok.kind in {TokenKind.Star, TokenKind.Mul}:
         self.advance()
         var varargs = Parameter(isVarargs: true)
         if self.tok.kind in {TokenKind.Comma, TokenKind.RParen, TokenKind.Colon}:
+            ## bare `*`: keyword-only separator (annotation on it is skipped)
+            if self.tok.kind == TokenKind.Colon:
+                discard self.parseTypeExpression()
             return varargs
         varargs.name = self.parseName("Expected parameter name after '*'")
         if self.match(TokenKind.Colon):
             varargs.typeName = self.parseTypeExpression()
         return varargs
-    if self.tok.kind == TokenKind.StarStar:
+    if self.tok.kind in {TokenKind.StarStar, TokenKind.Power}:
         self.advance()
         var kwargs = Parameter(isKwargs: true,
                                name: self.parseName("Expected parameter name after '**'"))
@@ -584,20 +598,31 @@ proc parseParameters(self: var Parser): seq[Parameter] =
             varargsSeen = true
             keywordOnly = true
             if parameter.name.len > 0:
+                if parameter.name in names:
+                    self.raiseErrorWithCurrentToken("Duplicate parameter name '" &
+                                                    parameter.name & "'")
                 names.add(parameter.name)
+                parameters.add(parameter)
         elif parameter.isKwargs:
             kwargsSeen = true
-            names.add(parameter.name)
-        else:
             if parameter.name in names:
                 self.raiseErrorWithCurrentToken("Duplicate parameter name '" &
                                                 parameter.name & "'")
             names.add(parameter.name)
+            parameters.add(parameter)
+        else:
+            if parameter.name in names:
+                self.raiseErrorWithCurrentToken("Duplicate parameter name '" &
+                                                parameter.name & "'")
             if parameter.defaultValue != nil:
                 seenDefault = true
             elif seenDefault and not keywordOnly:
                 self.raiseErrorWithCurrentToken("Non-default parameter '" & parameter.name &
                                                 "' follows a default parameter")
+            if not keywordOnly and self.tok.kind == TokenKind.Div:
+                self.raiseErrorWithCurrentToken(
+                    "Positional-only parameters ('/') are not part of Thm")
+            names.add(parameter.name)
             if keywordOnly:
                 var keywordParameter = parameter
                 keywordParameter.keywordOnly = true
@@ -685,18 +710,20 @@ proc parseCallArguments(self: var Parser): tuple[list: seq[CallArgument],
                                                  positional: seq[Expr],
                                                  keywords: seq[tuple[name: string, value: Expr]]] =
     var seenKeyword = initTable[string, bool]()
-    var seenStar = false
+    var seenStarStar = false
     while self.tok.kind != TokenKind.RParen and self.tok.kind != TokenKind.Eof:
-        if self.tok.kind == TokenKind.StarStar:
+        if self.tok.kind in {TokenKind.StarStar, TokenKind.Power}:
             self.advance()
             let value = self.parseExpression()
             result.list.add(CallArgument(kind: argStarStar, value: value))
-            seenStar = true
-        elif self.tok.kind == TokenKind.Star:
+            seenStarStar = true
+        elif self.tok.kind in {TokenKind.Star, TokenKind.Mul}:
             self.advance()
             let value = self.parseExpression()
             result.list.add(CallArgument(kind: argStar, value: value))
-            seenStar = true
+            if seenKeyword.len > 0:
+                self.raiseErrorWithCurrentToken(
+                    "Starred argument cannot follow a keyword argument")
         elif self.tok.kind == TokenKind.Identifier and self.peekKind() == TokenKind.Assign:
             let name = self.parseName()
             self.advance()
@@ -707,8 +734,10 @@ proc parseCallArguments(self: var Parser): tuple[list: seq[CallArgument],
             result.list.add(CallArgument(kind: argKeyword, name: name, value: value))
             result.keywords.add((name, value))
         else:
-            if seenKeyword.len > 0 or seenStar:
-                self.raiseErrorWithCurrentToken("Positional argument cannot follow a keyword argument")
+            ## a plain positional argument may follow `*args` (f(*xs, 10))
+            if seenKeyword.len > 0 or seenStarStar:
+                self.raiseErrorWithCurrentToken(
+                    "Positional argument cannot follow a keyword argument")
             let value = self.parseExpression()
             result.list.add(CallArgument(kind: argPositional, value: value))
             result.positional.add(value)
@@ -801,6 +830,21 @@ proc parsePrimary(self: var Parser): Expr =
         let awaitExpr = AwaitExpr(value: value)
         awaitExpr.sourceLoc = self.locationOf(start)
         expression = awaitExpr
+    of TokenKind.Yield:
+        self.advance()
+        var value: Expr = nil
+        var isFrom = false
+        if self.tok.kind == TokenKind.From:
+            self.advance()
+            isFrom = true
+            value = self.parseExpression()
+        elif self.tok.kind notin {TokenKind.Newline, TokenKind.Semicolon, TokenKind.RParen,
+                                  TokenKind.RBracket, TokenKind.RBrace, TokenKind.Colon,
+                                  TokenKind.Comma, TokenKind.Eof}:
+            value = self.parseExpression()
+        let yieldExpr = YieldExpr(value: value, isFrom: isFrom)
+        yieldExpr.sourceLoc = self.locationOf(start)
+        expression = yieldExpr
     of TokenKind.LParen:
         self.advance()
         if self.tok.kind == TokenKind.RParen:
@@ -808,7 +852,12 @@ proc parsePrimary(self: var Parser): Expr =
             expression = TupleExpr(elements: @[])
         else:
             let first = self.parseExpression()
-            if self.tok.kind == TokenKind.Comma:
+            if self.tok.kind == TokenKind.For:
+                let comprehension = ComprehensionExpr(self.parseComprehension(ckGenerator, first))
+                self.expect(TokenKind.RParen,
+                            "Expected ')' at the end of the generator expression")
+                expression = comprehension
+            elif self.tok.kind == TokenKind.Comma:
                 var elements: seq[Expr] = @[first]
                 while self.match(TokenKind.Comma):
                     if self.tok.kind == TokenKind.RParen:
@@ -821,13 +870,23 @@ proc parsePrimary(self: var Parser): Expr =
                 expression = first
     of TokenKind.LBracket:
         self.advance()
-        var elements: seq[Expr] = @[]
-        while self.tok.kind != TokenKind.RBracket and self.tok.kind != TokenKind.Eof:
-            elements.add(self.parseExpression())
-            if not self.match(TokenKind.Comma):
-                break
-        self.expect(TokenKind.RBracket, "Expected ']' at the end of the list")
-        expression = ListExpr(elements: elements)
+        if self.tok.kind == TokenKind.RBracket:
+            self.advance()
+            expression = ListExpr(elements: @[])
+        else:
+            let first = self.parseExpression()
+            if self.tok.kind == TokenKind.For:
+                let comprehension = ComprehensionExpr(self.parseComprehension(ckList, first))
+                self.expect(TokenKind.RBracket, "Expected ']' at the end of the comprehension")
+                expression = comprehension
+            else:
+                var elements: seq[Expr] = @[first]
+                while self.match(TokenKind.Comma):
+                    if self.tok.kind == TokenKind.RBracket:
+                        break
+                    elements.add(self.parseExpression())
+                self.expect(TokenKind.RBracket, "Expected ']' at the end of the list")
+                expression = ListExpr(elements: elements)
     of TokenKind.LBrace:
         expression = self.parseBraceLiteral()
     else:
@@ -889,32 +948,50 @@ proc parseBraceLiteral(self: var Parser): Expr =
         return DictExpr(keys: @[], values: @[])
     var firstKey: Expr
     var isDict = false
+    var shorthandKey = false
     if self.tok.kind == TokenKind.Identifier and self.peekKind() == TokenKind.Colon:
         firstKey = StringExpr(value: self.tok.value)
-        self.advance()
+        shorthandKey = true
+        self.advance()  # identifier
+        self.advance()  # ':'
         isDict = true
     else:
         firstKey = self.parseExpression()
-    if self.tok.kind == TokenKind.Colon:
-        isDict = true
+        if self.tok.kind == TokenKind.Colon:
+            self.advance()  # ':'
+            isDict = true
     if isDict:
-        var keys: seq[Expr] = @[]
-        var values: seq[Expr] = @[]
-        self.expect(TokenKind.Colon, "Expected ':' in a dictionary entry")
-        keys.add(firstKey)
-        values.add(self.parseExpression())
+        let value = self.parseExpression()
+        if self.tok.kind == TokenKind.For:
+            ## dict comprehension `{k: v for x in xs}`: a bare identifier key
+            ## is an expression here, not the `{key: value}` string shorthand
+            if shorthandKey:
+                firstKey = IdentifierExpr(name: StringExpr(firstKey).value)
+            let comprehension = ComprehensionExpr(self.parseComprehension(ckDict, firstKey))
+            comprehension.valueExpr = value
+            self.expect(TokenKind.RBrace,
+                        "Expected '}' at the end of the dictionary comprehension")
+            return comprehension
+        var keys: seq[Expr] = @[firstKey]
+        var values: seq[Expr] = @[value]
         while self.match(TokenKind.Comma):
             if self.tok.kind == TokenKind.RBrace:
                 break
             if self.tok.kind == TokenKind.Identifier and self.peekKind() == TokenKind.Colon:
                 keys.add(StringExpr(value: self.tok.value))
-                self.advance()
+                self.advance()  # identifier
+                self.advance()  # ':'
             else:
                 keys.add(self.parseExpression())
-            self.expect(TokenKind.Colon, "Expected ':' in a dictionary entry")
+                self.expect(TokenKind.Colon, "Expected ':' in a dictionary entry")
             values.add(self.parseExpression())
         self.expect(TokenKind.RBrace, "Expected '}' at the end of the dictionary")
         return DictExpr(keys: keys, values: values)
+    if self.tok.kind == TokenKind.For:
+        ## set comprehension `{x for x in xs}`
+        let comprehension = ComprehensionExpr(self.parseComprehension(ckSet, firstKey))
+        self.expect(TokenKind.RBrace, "Expected '}' at the end of the set comprehension")
+        return comprehension
     var elements: seq[Expr] = @[firstKey]
     while self.match(TokenKind.Comma):
         if self.tok.kind == TokenKind.RBrace:
@@ -923,6 +1000,41 @@ proc parseBraceLiteral(self: var Parser): Expr =
     self.expect(TokenKind.RBrace, "Expected '}' at the end of the set")
     discard start
     SetExpr(elements: elements)
+
+proc parseComprehension(self: var Parser, kind: ComprehensionKind,
+        element: Expr): Expr =
+    ## After the element expression: one or more `for target in iterable`
+    ## clauses, each followed by zero or more `if condition` filters. A filter
+    ## is stored as a clause with a nil iterable and a condition expression.
+    var clauses: seq[ComprehensionClause] = @[]
+    while self.tok.kind == TokenKind.For:
+        self.advance()
+        var clause = ComprehensionClause()
+        if self.tok.kind == TokenKind.LBracket:
+            self.advance()
+            clause.targetExpr = self.parseTupleTarget(self.parseTarget(), TokenKind.RBracket)
+            self.expect(TokenKind.In, "Expected 'in' in a comprehension")
+        else:
+            let first = self.parseTarget()
+            if self.tok.kind == TokenKind.Comma:
+                var elements: seq[Expr] = @[first]
+                while self.match(TokenKind.Comma):
+                    if self.tok.kind == TokenKind.In:
+                        break
+                    elements.add(self.parseTarget())
+                clause.targetExpr = TargetExpr(elements: elements, kind: TokenKind.Comma)
+            else:
+                clause.targetExpr = first
+                if first of IdentifierExpr:
+                    clause.target = IdentifierExpr(first).name
+            self.expect(TokenKind.In, "Expected 'in' in a comprehension")
+        clause.iterable = self.parseOr()
+        clauses.add(clause)
+        while self.tok.kind == TokenKind.If:
+            self.advance()
+            let condition = self.parseOr()
+            clauses.add(ComprehensionClause(condition: condition))
+    ComprehensionExpr(kind: kind, elementExpr: element, clauses: clauses)
 
 proc parsePostfix(self: var Parser): Expr =
     var expression = self.parsePrimary()
@@ -1152,6 +1264,55 @@ proc parseTupleAssignment(self: var Parser, start: Token): Expr =
     result = AssignmentExpr(name: "", value: self.parseExpression(),
                             operatorKind: operatorToken, target: pattern)
 
+proc parseSwitchExpression(self: var Parser, start: Token): Expr =
+    ## JavaScript-style switch:
+    ##   switch (expr) { case v: ... break  default: ... }
+    ## Case/default labels must be direct children of the switch body.
+    self.expect(TokenKind.LParen, "Expected '(' after 'switch'")
+    let controlling = self.parseExpression()
+    self.expect(TokenKind.RParen, "Expected ')' after the switch expression")
+    self.expect(TokenKind.LBrace, "Expected '{' at the start of the switch body")
+    var clauses: seq[SwitchClause] = @[]
+    var seenDefault = false
+    skipSeparators(self)
+    while self.tok.kind != TokenKind.RBrace and self.tok.kind != TokenKind.Eof:
+        if self.tok.kind == TokenKind.Case:
+            self.advance()
+            let caseValue = self.parseExpression()
+            self.expect(TokenKind.Colon, "Expected ':' after the case value")
+            clauses.add(SwitchClause(caseValue: caseValue, isDefault: false))
+        elif self.tok.kind == TokenKind.Default:
+            if seenDefault:
+                self.raiseErrorWithCurrentToken("Duplicate 'default' clause in switch")
+            seenDefault = true
+            self.advance()
+            self.expect(TokenKind.Colon, "Expected ':' after 'default'")
+            clauses.add(SwitchClause(isDefault: true))
+        elif self.tok.kind in {TokenKind.RBrace, TokenKind.Eof}:
+            break
+        else:
+            if clauses.len == 0:
+                self.raiseErrorWithCurrentToken(
+                    "Expected 'case' or 'default' at the start of a switch body")
+            let statementStart = self.tok
+            let statement = self.parseStatement()
+            clauses[^1].body.add(statement)
+            if statement.sourceLoc.line == 0:
+                statement.sourceLoc = self.locationOf(statementStart)
+        skipSeparators(self)
+    self.expect(TokenKind.RBrace, "Expected '}' at the end of the switch body")
+    let switchExpr = SwitchExpr(controllingExpr: controlling, clauses: clauses)
+    switchExpr.sourceLoc = self.locationOf(start)
+    switchExpr
+
+proc parseNameList(self: var Parser, keyword: string): seq[string] =
+    result = @[]
+    while true:
+        result.add(self.parseName("Expected a name after '" & keyword & "'"))
+        if not self.match(TokenKind.Comma):
+            break
+    return result
+
 proc parseSimpleStatement(self: var Parser): Expr =
     skipSeparators(self)
     let start = self.tok
@@ -1190,7 +1351,14 @@ proc parseSimpleStatement(self: var Parser): Expr =
     of TokenKind.Typedef:
         result = self.parseTypeDefExpression()
     of TokenKind.Global:
-        self.raiseError("'global' is reserved but not supported yet", start)
+        self.advance()
+        result = Expr(GlobalExpr(names: self.parseNameList("global")))
+    of TokenKind.Nonlocal:
+        self.advance()
+        result = Expr(NonlocalExpr(names: self.parseNameList("nonlocal")))
+    of TokenKind.Switch:
+        self.advance()
+        result = self.parseSwitchExpression(start)
     of TokenKind.Async:
         self.advance()
         if self.tok.kind == TokenKind.For:

@@ -4,9 +4,8 @@
 # Design notes (see docs/syntax.md):
 #   * Whitespace is spaces and tabs; '\r' is ignored so CRLF and LF behave
 #     identically. A newline token is emitted for every '\n'.
-#   * Lines are 1-based, columns are 1-based. Because '\r' is skipped and the
-#     source is treated as bytes, a column counts source characters, and all
-#     characters of a multi-byte identifier advance the column by one.
+#   * Lines and columns are 1-based. Columns count UTF-8 bytes after '\r' is
+#     removed; each byte of a multi-byte identifier advances the column.
 #   * Identifiers are ASCII letters/digits/underscore, or a run of non-ASCII
 #     (Bangla) characters plus digits/underscore. A single identifier may not
 #     mix ASCII letters and non-ASCII characters.
@@ -27,11 +26,12 @@ const operatorNames = [
     "**=", "//=", "<<=", ">>=",
     "->", "**", "//", "<<", ">>", ">=", "<=", "==", "!=",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
-    "=", "+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "~"
+    "=", "+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "~", "!"
 ]
 
 proc operatorKind(op: string): TokenKind =
     case op
+    of "!": Not
     of "+": Add
     of "-": Sub
     of "*": Mul
@@ -158,7 +158,12 @@ let englishKeywords = {
     "not": TokenKind.Not,
     "in": TokenKind.In,
     "is": TokenKind.Is,
-    "global": TokenKind.Global
+    "global": TokenKind.Global,
+    "switch": TokenKind.Switch,
+    "case": TokenKind.Case,
+    "default": TokenKind.Default,
+    "nonlocal": TokenKind.Nonlocal,
+    "yield": TokenKind.Yield
 }.toTable
 
 type

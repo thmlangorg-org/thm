@@ -33,6 +33,7 @@ proc typeName*(value: Value): string =
     of vkClass: "type"
     of vkInstance: value.instanceValue.klass.classValue.name
     of vkModule: "module"
+    of vkGenerator: "generator"
 
 proc className*(value: Value): string =
     case value.kind
@@ -49,6 +50,7 @@ proc className*(value: Value): string =
     of vkClass: "type"
     of vkInstance: value.instanceValue.klass.classValue.name
     of vkModule: "module"
+    of vkGenerator: "generator"
 
 proc truthy*(value: Value): bool =
     case value.kind
@@ -171,6 +173,7 @@ proc reprImpl(value: Value, seen: var seq[pointer]): string =
         else:
             "<" & typeName(value) & " object>"
     of vkModule: "<module " & value.moduleValue.name & ">"
+    of vkGenerator: "<generator " & value.generatorValue.name & ">"
 
 proc repr*(value: Value): string =
     var seen: seq[pointer] = @[]
@@ -233,6 +236,7 @@ proc valuesEqual*(leftValue, rightValue: Value): bool =
     of vkClass: leftValue.classValue == rightValue.classValue
     of vkInstance: leftValue.instanceValue == rightValue.instanceValue
     of vkModule: leftValue.moduleValue == rightValue.moduleValue
+    of vkGenerator: leftValue.generatorValue == rightValue.generatorValue
 
 proc sameRefs[T](left, right: T): bool =
     ## Deep structural equality for the data stored inside Value variants
@@ -277,6 +281,7 @@ proc sameIdentity*(leftValue, rightValue: Value): bool =
     of vkNative: leftValue.nativeValue == rightValue.nativeValue
     of vkProperty: leftValue.propertyValue == rightValue.propertyValue
     of vkModule: leftValue.moduleValue == rightValue.moduleValue
+    of vkGenerator: leftValue.generatorValue == rightValue.generatorValue
     else: valuesEqual(leftValue, rightValue)
 
 proc isHashable*(value: Value): bool =
@@ -305,6 +310,7 @@ proc hashKey*(value: Value): string =
     of vkClass: "c:" & $cast[uint](value.classValue)
     of vkInstance: "o:" & $cast[uint](value.instanceValue)
     of vkModule: "m:" & $cast[uint](value.moduleValue)
+    of vkGenerator: "g:" & $cast[uint](value.generatorValue)
     else: "x:" & repr(value)
 
 proc displayKey*(key: string, original: Value): string =

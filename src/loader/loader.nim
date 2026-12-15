@@ -79,8 +79,13 @@ proc resolve*(loader: ModuleLoader, moduleName: string,
 
 proc resolveRelative*(loader: ModuleLoader, moduleName: string,
                       directory: string): string =
-    ## `from .x import y`: resolve `x` inside `directory` only.
-    discard loader
+    ## `from . import y` resolves the package `__init__.thm`; `from .x` resolves
+    ## x.thm or x/__init__.thm inside the package directory.
+    if moduleName.len == 0:
+        let initPath = directory / "__init__.thm"
+        if fileExists(initPath):
+            return absolutePath(initPath)
+        return ""
     for candidate in moduleCandidates(directory, moduleName):
         if fileExists(candidate):
             return absolutePath(candidate)

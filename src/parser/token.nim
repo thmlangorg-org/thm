@@ -103,6 +103,11 @@ type
         Raise,
         Pass,
         Global,
+        Switch,
+        Case,
+        Default,
+        Nonlocal,
+        Yield,
 
         # special characters
         LParen,

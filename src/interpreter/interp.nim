@@ -13,6 +13,7 @@ import ./core
 import ../parser/lexer
 import ../parser/parser
 import ../parser/ast
+import ../semantic/validate as semantic
 import ../runtime/values
 import ../runtime/errors
 import ../errors/error as errorModule
@@ -24,18 +25,26 @@ export errors
 
 proc runFile*(path: string, modulePaths: openArray[string] = []): seq[Value] =
     ## Runs a `.thm` file and returns the value of each top-level statement.
+    ## Parse -> semantic validation (with source text) -> execute.
     let source = readFile(path)
     var interpreter = newInterpreter(path, modulePaths)
     var lexer = newLexer(source, path)
     var parser = newParser(lexer.tokenize(), path)
     let programs = parser.parse()
-    semantic.validate(programs, path)
-    interpreter.interpretSource(source, path)
+    semantic.validate(programs, path, source)
+    interpreter.interpret(programs)
 
-proc runSource*(source: string, filePath = "<string>"): seq[Value] =
+proc runSource*(source: string, filePath = "<string>",
+               modulePaths: openArray[string] = []): seq[Value] =
     ## Runs source text with a fresh interpreter (used by tests/examples).
-    var interpreter = newInterpreter(filePath)
-    interpreter.interpretSource(source, filePath)
+    ## Uses the same parse -> semantic validation -> execute pipeline as
+    ## `runFile` so both public entry points reject the same invalid programs.
+    var interpreter = newInterpreter(filePath, modulePaths)
+    var lexer = newLexer(source, filePath)
+    var parser = newParser(lexer.tokenize(), filePath)
+    let programs = parser.parse()
+    semantic.validate(programs, filePath, source)
+    interpreter.interpret(programs)
 
 proc formatThmError*(error: ThmError): string =
     formatError(error)

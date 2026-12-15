@@ -1,13 +1,22 @@
 # Thm Syntax
 
+Thm is its own language with selected Python-inspired features and its own
+`do { ... }` block syntax (Bangla `কর { ... }`). It is **not** Python:
+`with`, `with open(...)`, `open()`, and a standard library are **not** part of
+the language.
+
 ## Expressions
 
 ```thm
 1 + 2 * 3
 12.5 / 2
 (1 + 2) * 3
+not false
 !false
+a != b
 ```
+
+Both `not x` and `!x` are logical negation; `!=` is the inequality operator.
 
 ## Variables and types
 
@@ -18,7 +27,13 @@ items = [1, 2, 3]
 person = {"name": "Sobuj", নাম: "সবুজ"}
 person.name
 person["নাম"]
+person.name = "Grace"
 ```
+
+Dictionary entries may be accessed with brackets or with dot notation.
+`d.name` first checks real dictionary methods (`get`, `keys`, ...) and then
+falls back to the dictionary key `"name"`; a missing key raises `AttributeError`.
+`d["name"]` behaves as before.
 
 ## Functions
 
@@ -31,6 +46,26 @@ func add(a:int, b:int):int do {
     ফেরত ক + খ
 }
 ```
+
+Parameter forms: positional parameters with optional defaults, `*args`
+(variadic positional), a bare `*` (keyword-only separator), keyword-only
+parameters with optional defaults, and `**kwargs`. Positional-only parameters
+(`/`) are not part of Thm and are rejected with a syntax error. `**kwargs`
+must be unique and last.
+
+```thm
+func f(a, b=2, *rest, *, key=1, **kw) do {
+    return a
+}
+f(1, *[2, 3], 4, key=5)
+f(x=1, **{"b": 2})
+```
+
+Call arguments may be positional, `name=value`, `*iterable` and `**mapping`.
+`*iterable` is expanded in source order (so `f(*xs, 10)` is valid); a plain
+positional argument may not follow a keyword argument or `**mapping`.
+Duplicate keyword names (including ones introduced by `**mapping`) are a
+`TypeError`.
 
 ## Classes
 
@@ -48,6 +83,9 @@ class A do {
 }
 ```
 
+A class body is not a function: `return` directly inside a class body is a
+semantic error, while `return` inside a method is fine.
+
 ## Control flow
 
 ```thm
@@ -64,12 +102,127 @@ if x > 10 do {
 }
 ```
 
+`break` exits the nearest loop or switch; `continue` applies only to loops.
+A function declared inside a loop/switch does not inherit the outer loop or
+switch context.
+
+## Switch / case
+
+JavaScript-style switch with braces, parentheses around the controlling
+expression, `case value:` labels and an optional `default:` (at most once).
+`case` and `default` are reserved words and cannot be used as bare identifiers.
+
+```thm
+switch (status) {
+    case 200:
+        print("OK")
+        break
+    case 404:
+        print("Not found")
+        break
+    default:
+        print("Unknown")
+}
+```
+
+The controlling expression is evaluated once. Case expressions are evaluated
+in source order until one matches using Thm equality. Execution then falls
+through clause by clause (JavaScript semantics) until `break` or the end of
+the switch. If no case matches, the `default` clause runs (if present).
+`case`/`default` labels must be direct children of the switch body; empty
+clause bodies are allowed.
+
+## Loops
+
+```thm
+while x > 0 do {
+    x = x - 1
+}
+
+for item in [1, 2, 3] do {
+    print(item)
+}
+```
+
+`for` over a generator pulls one item per iteration (lazy).
+
+## Generators
+
+```thm
+func counter(n) do {
+    i = 0
+    while i < n do {
+        yield i
+        i = i + 1
+    }
+}
+
+g = counter(3)
+next(g)        # 0
+g.send(10)     # resumes; the sent value becomes the result of `yield`
+for value in g do {
+    print(value)
+}
+```
+
+`yield value` and `yield from iterable` are only valid inside a function.
+A generator function returns a suspended generator without running its body;
+`next()`/`g.send(v)`/`g.close()` and `for` drive it lazily. A `return` inside a
+generator finishes it (the value is available as the `yield from` result).
+
+## Comprehensions
+
+```thm
+squares = [x * x for x in [1, 2, 3] if x > 1]
+unique = {x for x in [1, 1, 2]}
+table = {k: k * k for k in [1, 2, 3]}
+lazy = (x + 1 for x in [1, 2, 3])
+```
+
+List, set and dict comprehensions plus generator expressions are supported,
+with multiple `for` clauses and `if` filters. The comprehension variable lives
+in the comprehension's own scope and does not leak.
+
+## Global and nonlocal
+
+```thm
+x = 1
+func change() do {
+    global x
+    x = 42
+}
+
+func outer() do {
+    y = 1
+    func inner() do {
+        nonlocal y
+        y = 7
+    }
+    inner()
+    return y
+}
+```
+
+`global` writes into the module scope; `nonlocal` mutates the nearest
+enclosing function scope. `nonlocal` at module scope is a semantic error.
+
 ## Imports and exceptions
 
 ```thm
 import file.y
 from some import x as y
+from . import sibling
+from .sub import name
+from ..pkg import name
+from pkg import *
+```
 
+Relative imports resolve against the importing file's package (`__init__.thm`
+for a package, `name.thm` or `name/__init__.thm` for a submodule). Imports are
+cached and execute once; a circular import is a deterministic `ImportError`;
+a module that fails during initialization is not left in the cache.
+
+```thm
 try do {
     raise ValueError("hahaha")
 } except ValueError as e do {
@@ -78,3 +231,18 @@ try do {
     pass
 }
 ```
+
+## Diagnostics
+
+Source locations use 1-based line and column numbers. Columns count UTF-8
+bytes, so a multi-byte identifier occupies multiple column positions. CRLF and
+LF source files report the same line numbers.
+
+## Not part of Thm
+
+- No Python `with` statement, no `with open(...)`, no `open()` built-in, and
+  no file-I/O standard library modules.
+- `async` / `await` are parsed but not enabled; async functions and async
+  `for` are rejected by the semantic validator.
+- `match`/`case` pattern matching is not implemented (`case` belongs to
+  switch).

@@ -49,7 +49,7 @@ proc formatError*(error: ThmError): string =
         result = formatTraceback([StackFrame(file: error.location.file,
                                              line: error.location.line,
                                              column: error.location.column,
-                                             inBlock: "<module>")],
+                                             inBlock: "module")],
                                  error.exceptionName, error.detail)
     if error.cause != nil:
         result &= "\nThe above exception was the direct cause of the following exception:\n\n"

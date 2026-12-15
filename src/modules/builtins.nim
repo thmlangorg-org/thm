@@ -27,6 +27,10 @@ type
         ## The name -> implementation table; the single list of built-ins.
         functions*: Table[string, BuiltinFn]
 
+    BuiltinModuleDef* = object
+        functions*: Table[string, BuiltinFn]
+        values*: Table[string, Value]
+
     BuiltinHooks* = object
         ## Hooks installed by the interpreter so built-ins can reach runtime
         ## facilities without importing the interpreter (no import cycle).
@@ -35,8 +39,99 @@ type
         caseOf*: proc(value: Value, candidate: Value): bool
         attributeOf*: proc(value: Value, name: string): Value
         setAttributeOf*: proc(value: Value, name: string, newValue: Value)
+        nextValue*: proc(value: Value): Value
+        iterValue*: proc(value: Value): Value
 
 var hooks*: BuiltinHooks
+
+var backendFunctions = initTable[string, BuiltinFn]()
+var backendValues = initTable[string, Value]()
+var backendModules = initTable[string, BuiltinModuleDef]()
+
+proc registerBuiltinModule*(name: string) =
+    ## Declares a module implemented by the Nim backend. Re-registering a
+    ## module preserves its existing exports.
+    if name.len == 0:
+        raise newException(ValueError, "built-in module name cannot be empty")
+    let separator = name.rfind('.')
+    if separator > 0:
+        registerBuiltinModule(name[0 ..< separator])
+    if name notin backendModules:
+        backendModules[name] = BuiltinModuleDef(
+            functions: initTable[string, BuiltinFn](),
+            values: initTable[string, Value]())
+
+proc registerBuiltinModule*(name: string, exports: Table[string, Value]) =
+    registerBuiltinModule(name)
+    for exportName, value in exports:
+        backendModules[name].values[exportName] = value
+
+proc registerBuiltinFunction*(name: string, function: BuiltinFn) =
+    ## Registers a function in the global THM scope. A later registration
+    ## with the same name replaces the previous implementation.
+    if name.len == 0 or function.isNil:
+        raise newException(ValueError, "built-in function needs a name and implementation")
+    backendFunctions[name] = function
+
+proc registerBuiltinFunction*(moduleName, name: string, function: BuiltinFn) =
+    ## Registers a function exported by a built-in module.
+    if name.len == 0 or function.isNil:
+        raise newException(ValueError, "built-in function needs a name and implementation")
+    registerBuiltinModule(moduleName)
+    backendModules[moduleName].functions[name] = function
+
+proc registerBuiltinValue*(name: string, value: Value) =
+    ## Registers a value in the global THM scope.
+    if name.len == 0:
+        raise newException(ValueError, "built-in value name cannot be empty")
+    backendValues[name] = value
+
+proc registerBuiltinValue*(moduleName, name: string, value: Value) =
+    ## Registers a value exported by a built-in module.
+    if name.len == 0:
+        raise newException(ValueError, "built-in value name cannot be empty")
+    registerBuiltinModule(moduleName)
+    backendModules[moduleName].values[name] = value
+
+## Keep the spelling requested by existing Nim backend code, while exposing
+## the conventional `Builtin` spelling for new code.
+proc registerBuildinModule*(name: string) = registerBuiltinModule(name)
+proc registerBuildinModule*(name: string, exports: Table[string, Value]) =
+    registerBuiltinModule(name, exports)
+proc registerBuildinFunction*(name: string, function: BuiltinFn) =
+    registerBuiltinFunction(name, function)
+proc registerBuildinFunction*(moduleName, name: string, function: BuiltinFn) =
+    registerBuiltinFunction(moduleName, name, function)
+proc registerBuildinValue*(name: string, value: Value) =
+    registerBuiltinValue(name, value)
+proc registerBuildinValue*(moduleName, name: string, value: Value) =
+    registerBuiltinValue(moduleName, name, value)
+
+proc builtinValues*(): Table[string, Value] = backendValues
+
+proc builtinModuleNames*(): seq[string] =
+    for name in backendModules.keys:
+        result.add(name)
+
+proc createBuiltinModule*(name: string): Value =
+    if name notin backendModules:
+        return noneValue()
+    var namespace = initTable[string, Value]()
+    let definition = backendModules[name]
+    for exportName, value in definition.values:
+        namespace[exportName] = value
+    for exportName, function in definition.functions:
+        namespace[exportName] = nativeValue(NativeObj(
+            name: name & "." & exportName, fn: function))
+    let prefix = name & "."
+    for childName in backendModules.keys:
+        if childName.startsWith(prefix):
+            let remainder = childName[prefix.len .. ^1]
+            let childPart = remainder.split('.')[0]
+            if childPart notin namespace:
+                namespace[childPart] = createBuiltinModule(name & "." & childPart)
+    moduleValue(ModuleObj(name: name, path: "<builtin:" & name & ">",
+                          namespace: namespace))
 
 proc installHooks*(newHooks: BuiltinHooks) =
     hooks = newHooks
@@ -124,6 +219,26 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                 ending = valueToString(keyword.value)
             else:
                 fail("TypeError", "write() got an unexpected keyword argument '" &
+                     keyword.name & "'")
+        var text = ""
+        for index, argument in arguments:
+            if index > 0:
+                text.add(separator)
+            text.add(valueToString(argument))
+        text.add(ending)
+        stdout.write(text)
+        return noneValue())
+    result.register("দেখাও", proc(api: RootRef, arguments: seq[Value],
+                                  keywords: seq[tuple[name: string, value: Value]]): Value =
+        var separator = " "
+        var ending = "\n"
+        for keyword in keywords:
+            if keyword.name == "বিভাজক":
+                separator = valueToString(keyword.value)
+            elif keyword.name == "শেষ":
+                ending = valueToString(keyword.value)
+            else:
+                fail("TypeError", "দেখাও() দেখাও এই নামে কনো আর্গুমেন্ট গ্রহণ করে না '" &
                      keyword.name & "'")
         var text = ""
         for index, argument in arguments:
@@ -481,6 +596,23 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
     )
 
 
+    result.register("next", proc(api: RootRef, arguments: seq[Value],
+                                  keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("next", keywords)
+        expectCount("next", arguments, 1, 2)
+        try:
+            return hooks.nextValue(arguments[0])
+        except CatchableError:
+            if arguments.len == 2:
+                return arguments[1]
+            fail("StopIteration", ""))
+
+    result.register("iter", proc(api: RootRef, arguments: seq[Value],
+                                  keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("iter", keywords)
+        expectCount("iter", arguments, 1, 1)
+        hooks.iterValue(arguments[0]))
+
     result.register("getattr", proc(api: RootRef, arguments: seq[Value],
                                     keywords: seq[tuple[name: string, value: Value]]): Value =
         expectNoKeywords("getattr", keywords)
@@ -511,6 +643,9 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         hooks.setAttributeOf(arguments[0], asString(arguments[1], "setattr() name"),
                            arguments[2])
         return noneValue())
+
+    for name, function in backendFunctions:
+        result.register(name, function)
 
 # ---- registry view ----------------------------------------------------------
 

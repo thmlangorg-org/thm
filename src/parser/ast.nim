@@ -182,6 +182,15 @@ type
         elseBody*: seq[Expr]
         finallyBody*: seq[Expr]
 
+    SwitchClause* = object
+        caseValue*: Expr
+        body*: seq[Expr]
+        isDefault*: bool
+
+    SwitchExpr* = ref object of Expr
+        controllingExpr*: Expr
+        clauses*: seq[SwitchClause]
+
     ClassExpr* = ref object of Expr
         name*: string
         bases*: seq[Expr]
@@ -191,6 +200,12 @@ type
     TypeDefExpr* = ref object of Expr
         name*: string
         unionTypes*: seq[string]
+
+    GlobalExpr* = ref object of Expr
+        names*: seq[string]
+
+    NonlocalExpr* = ref object of Expr
+        names*: seq[string]
 
     ImportExpr* = ref object of Expr
         ## Relative imports use leading dots: `.` (current package) / `..`.
@@ -208,6 +223,29 @@ type
 
     AwaitExpr* = ref object of Expr
         value*: Expr
+
+    YieldExpr* = ref object of Expr
+        ## `yield value` (value may be nil) or `yield from iterable`
+        value*: Expr
+        isFrom*: bool
+
+    ComprehensionClause* = object
+        ## one `for target in iterable [if condition]` clause
+        target*: string
+        targetExpr*: Expr
+        iterable*: Expr
+        condition*: Expr
+
+    ComprehensionKind* = enum
+        ckList, ckSet, ckDict, ckGenerator
+
+    ComprehensionExpr* = ref object of Expr
+        ## `[expr for x in xs if cond]`, `{expr for ...}`, `{k: v for ...}`,
+        ## `(expr for ...)`; multiple `for`/`if` clauses are supported.
+        kind*: ComprehensionKind
+        elementExpr*: Expr
+        valueExpr*: Expr
+        clauses*: seq[ComprehensionClause]
 
     TernaryExpr* = ref object of Expr
         thenExpr*: Expr
@@ -255,11 +293,16 @@ proc nodeKind*(expr: Expr): string =
     elif expr of PassExpr: return "PassExpr"
     elif expr of RaiseExpr: return "RaiseExpr"
     elif expr of TryExpr: return "TryExpr"
+    elif expr of SwitchExpr: return "SwitchExpr"
     elif expr of ClassExpr: return "ClassExpr"
     elif expr of TypeDefExpr: return "TypeDefExpr"
+    elif expr of GlobalExpr: return "GlobalExpr"
+    elif expr of NonlocalExpr: return "NonlocalExpr"
     elif expr of ImportExpr: return "ImportExpr"
     elif expr of LambdaExpr: return "LambdaExpr"
     elif expr of AwaitExpr: return "AwaitExpr"
+    elif expr of YieldExpr: return "YieldExpr"
+    elif expr of ComprehensionExpr: return "ComprehensionExpr"
     elif expr of TernaryExpr: return "TernaryExpr"
     else: return "Expr"
 
@@ -327,16 +370,26 @@ method visitRaiseExpr*(self: Visitor, expr: RaiseExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement raise expressions")
 method visitTryExpr*(self: Visitor, expr: TryExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement try expressions")
+method visitSwitchExpr*(self: Visitor, expr: SwitchExpr): Value {.base.} =
+    raise newException(ValueError, "Visitor does not implement switch expressions")
 method visitClassExpr*(self: Visitor, expr: ClassExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement class expressions")
 method visitTypeDefExpr*(self: Visitor, expr: TypeDefExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement typedef expressions")
+method visitGlobalExpr*(self: Visitor, expr: GlobalExpr): Value {.base.} =
+    raise newException(ValueError, "Visitor does not implement global declarations")
+method visitNonlocalExpr*(self: Visitor, expr: NonlocalExpr): Value {.base.} =
+    raise newException(ValueError, "Visitor does not implement nonlocal declarations")
 method visitImportExpr*(self: Visitor, expr: ImportExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement import expressions")
 method visitLambdaExpr*(self: Visitor, expr: LambdaExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement lambda expressions")
 method visitAwaitExpr*(self: Visitor, expr: AwaitExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement await expressions")
+method visitYieldExpr*(self: Visitor, expr: YieldExpr): Value {.base.} =
+    raise newException(ValueError, "Visitor does not implement yield expressions")
+method visitComprehensionExpr*(self: Visitor, expr: ComprehensionExpr): Value {.base.} =
+    raise newException(ValueError, "Visitor does not implement comprehension expressions")
 method visitTernaryExpr*(self: Visitor, expr: TernaryExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement ternary expressions")
 
@@ -392,9 +445,18 @@ method accept*(self: ContinueExpr, visitor: Visitor): Value =
 method accept*(self: PassExpr, visitor: Visitor): Value = visitor.visitPassExpr(self)
 method accept*(self: RaiseExpr, visitor: Visitor): Value = visitor.visitRaiseExpr(self)
 method accept*(self: TryExpr, visitor: Visitor): Value = visitor.visitTryExpr(self)
+method accept*(self: SwitchExpr, visitor: Visitor): Value =
+    visitor.visitSwitchExpr(self)
 method accept*(self: ClassExpr, visitor: Visitor): Value = visitor.visitClassExpr(self)
 method accept*(self: TypeDefExpr, visitor: Visitor): Value = visitor.visitTypeDefExpr(self)
+method accept*(self: GlobalExpr, visitor: Visitor): Value =
+    visitor.visitGlobalExpr(self)
+method accept*(self: NonlocalExpr, visitor: Visitor): Value =
+    visitor.visitNonlocalExpr(self)
 method accept*(self: ImportExpr, visitor: Visitor): Value = visitor.visitImportExpr(self)
 method accept*(self: LambdaExpr, visitor: Visitor): Value = visitor.visitLambdaExpr(self)
 method accept*(self: AwaitExpr, visitor: Visitor): Value = visitor.visitAwaitExpr(self)
+method accept*(self: YieldExpr, visitor: Visitor): Value = visitor.visitYieldExpr(self)
+method accept*(self: ComprehensionExpr, visitor: Visitor): Value =
+    visitor.visitComprehensionExpr(self)
 method accept*(self: TernaryExpr, visitor: Visitor): Value = visitor.visitTernaryExpr(self)

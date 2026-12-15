@@ -3,11 +3,13 @@ Thm Language
 
 Thm is a dynamically typed, interpreted language that accepts both English and
 Bangla keywords. Syntax blocks use `do { ... }` or the Bangla equivalent
-`কর { ... }`. Python-style expressions, functions, classes, imports, exceptions,
-generators, decorators, async/await, and type annotations are planned language
-features. The implementation includes a lexer, statement/expression parser, visitor AST,
-runtime environments, functions, classes, collections, control flow,
-exceptions, type annotations, imports/loader scaffolding, and built-in calls.
+`কর { ... }`. Thm has its own `do { ... }` block syntax and is not Python: there is no
+`with`, no `open()`, and no standard library. The implementation includes a
+lexer, statement/expression parser, visitor AST, runtime environments,
+functions, classes, collections, control flow (including JavaScript-style
+`switch`/`case`), exceptions, generators, comprehensions, `global`/`nonlocal`,
+imports and packages, type annotations, and built-in calls. `async`/`await` are
+parsed but rejected by the semantic validator until a scheduler exists.
 Runtime and syntax diagnostics are formatted for `.thm` sources. Unhandled
 exceptions show a traceback-style location and exception name/message without
 Nim implementation frames.
@@ -40,16 +42,17 @@ multiline documentation text in the lexer.
 Data types include integers, floats, strings, booleans, none, lists, dictionaries,
 tuples, and sets. Dict entries may use quoted or unquoted keys and are accessed
 with brackets or dot notation. Type annotations, generic functions, classes,
-decorators, async functions, imports, and exception handling are language goals
-and are being implemented by the parser, interpreter, and module loader.
+generators, comprehensions, `global`/`nonlocal`, switch/case, imports and
+exception handling are implemented by the parser, validator, interpreter and
+module loader. Async/await and static type checking are not implemented yet.
 
 Project layout
 --------------
 * `src/parser/` - token, lexer, AST, and parser implementation
 * `src/interpreter/` - expression evaluation
 * `src/errors/` - structured syntax and traceback errors
-* `src/loader/` - planned module loading
-* `src/modules/` - planned built-in modules
-* `src/environment/` - planned runtime environments
+* `src/loader/` - module resolution (`-I`, packages, relative imports)
+* `src/modules/` - built-in functions (not a standard library)
+* `src/environment/` - lexical scopes
 * `docs/` - language documentation
 * `examples/` - runnable examples

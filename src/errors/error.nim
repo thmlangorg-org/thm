@@ -106,3 +106,6 @@ proc tokenLocationError*(file, message: string, token: Token,
         if sourceLine.len > 0: sourceLine
         else: token.value
     newSyntaxError(file, message, token.line, token.column, context)
+
+
+

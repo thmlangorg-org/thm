@@ -1,0 +1,8 @@
+
+
+
+
+ts = __read__file__("src/thm.nim","wt")
+
+write(ts)
+

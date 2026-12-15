@@ -22,14 +22,18 @@ type
         parent*: Environment
         ## root (module) scope, kept explicit for `global`
         isRoot*: bool
+        globalNames*: Table[string, bool]
+        nonlocalNames*: Table[string, bool]
 
 proc newEnvironment*(parent: Environment): Environment =
     Environment(values: initOrderedTable[string, Value](), parent: parent,
-                isRoot: parent == nil)
+                isRoot: parent == nil, globalNames: initTable[string, bool](),
+                nonlocalNames: initTable[string, bool]())
 
 proc newEnvironment*(): Environment =
     Environment(values: initOrderedTable[string, Value](), parent: nil,
-                isRoot: true)
+                isRoot: true, globalNames: initTable[string, bool](),
+                nonlocalNames: initTable[string, bool]())
 
 proc root*(environment: Environment): Environment =
     var current: Environment = environment
@@ -75,6 +79,21 @@ proc assign*(environment: Environment, name: string, value: Value): bool =
 
 proc assignGlobal*(environment: Environment, name: string, value: Value) =
     environment.root().define(name, value)
+
+proc declareGlobal*(environment: Environment, name: string) =
+    environment.globalNames[name] = true
+
+proc declareNonlocal*(environment: Environment, name: string) =
+    environment.nonlocalNames[name] = true
+
+proc assignNonlocal*(environment: Environment, name: string, value: Value): bool =
+    var current = environment.parent
+    while current != nil and not current.isRoot:
+        if name in current.values:
+            current.values[name] = share(value)
+            return true
+        current = current.parent
+    false
 
 proc parentOf*(environment: Environment): Environment =
     environment.parent

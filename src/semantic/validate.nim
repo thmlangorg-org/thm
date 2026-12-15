@@ -14,6 +14,7 @@
 # defined in a loop is still rejected.
 #
 
+import std/tables
 import ../parser/ast
 from ../errors/error import NoStackError, newSyntaxError, sourceLineAt
 
@@ -21,6 +22,7 @@ type
     Context = object
         file: string
         loopDepth: int
+        switchDepth: int
         functionDepth: int
         asyncDepth: int
         source: string
@@ -45,7 +47,7 @@ proc checkExpression(context: Context, expr: Expr) =
        "TypeDefExpr", "TargetExpr":
         case nodeKind(expr)
         of "BreakExpr":
-            if context.loopDepth == 0:
+            if context.loopDepth == 0 and context.switchDepth == 0:
                 fail(context, "'break' outside loop", expr.sourceLoc)
         of "ContinueExpr":
             if context.loopDepth == 0:
@@ -125,6 +127,8 @@ proc checkExpression(context: Context, expr: Expr) =
         var nested = context
         inc nested.functionDepth
         nested.loopDepth = 0
+        nested.switchDepth = 0
+        nested.switchDepth = 0
         if function.isAsync:
             inc nested.asyncDepth
         for parameter in function.parameters:
@@ -134,7 +138,7 @@ proc checkExpression(context: Context, expr: Expr) =
             fail(context, "async functions are declared but not implemented yet; " &
                  "remove 'async' or await in a later version", expr.sourceLoc)
         for statement in function.body:
-            checkExpression(nested, Expr(statement))
+            checkExpression(nested, statement)
     of "IfExpr":
         let ifExpr = IfExpr(expr)
         checkExpression(context, ifExpr.condition)
@@ -172,21 +176,66 @@ proc checkExpression(context: Context, expr: Expr) =
             checkBlock(context, clause.body)
         checkBlock(context, tryExpr.elseBody)
         checkBlock(context, tryExpr.finallyBody)
+    of "GlobalExpr":
+        var seen = initTable[string, bool]()
+        for name in GlobalExpr(expr).names:
+            if seen.hasKey(name):
+                fail(context, "Duplicate global declaration '" & name & "'", expr.sourceLoc)
+            seen[name] = true
+    of "NonlocalExpr":
+        if context.functionDepth == 0:
+            fail(context, "'nonlocal' is only allowed inside a function",
+                 expr.sourceLoc)
+        var seen = initTable[string, bool]()
+        for name in NonlocalExpr(expr).names:
+            if seen.hasKey(name):
+                fail(context, "Duplicate nonlocal declaration '" & name & "'", expr.sourceLoc)
+            seen[name] = true
+    of "SwitchExpr":
+        let switchExpr = SwitchExpr(expr)
+        checkExpression(context, switchExpr.controllingExpr)
+        var switchContext = context
+        inc switchContext.switchDepth
+        for clause in switchExpr.clauses:
+            if clause.caseValue != nil:
+                checkExpression(switchContext, clause.caseValue)
+            checkBlock(switchContext, clause.body)
     of "ClassExpr":
         let classExpr = ClassExpr(expr)
         for decorator in classExpr.decorators:
             checkExpression(context, decorator)
         checkBlock(context, classExpr.bases)
+        ## A class body is NOT a function: `return` directly inside a class
+        ## body must be rejected. It is not a loop either: `break`/`continue`
+        ## and loop context do not leak into class statements.
         var classContext = context
-        inc classContext.functionDepth
+        classContext.functionDepth = 0
         classContext.loopDepth = 0
+        classContext.switchDepth = 0
+        classContext.asyncDepth = 0
         for statement in classExpr.body:
-            checkExpression(classContext, Expr(statement))
+            checkExpression(classContext, statement)
+    of "YieldExpr":
+        ## Generators: `yield` and `yield from` are only legal inside a function.
+        if context.functionDepth == 0:
+            fail(context, "'yield' outside function", expr.sourceLoc)
+        checkExpression(context, YieldExpr(expr).value)
+    of "ComprehensionExpr":
+        ## Comprehension variables do not leak into the enclosing scope, and
+        ## generators are iterables, so only their expressions are checked.
+        let comprehension = ComprehensionExpr(expr)
+        checkExpression(context, comprehension.elementExpr)
+        if comprehension.valueExpr != nil:
+            checkExpression(context, comprehension.valueExpr)
+        for clause in comprehension.clauses:
+            checkExpression(context, clause.iterable)
+            if clause.condition != nil:
+                checkExpression(context, clause.condition)
     else:
         discard
 
 proc validate*(programs: Programs, filePath: string, source = "") =
     ## Raises `NoStackError` (SyntaxError) for the first invalid construct.
-    let context = Context(file: filePath, loopDepth: 0, functionDepth: 0,
+    let context = Context(file: filePath, loopDepth: 0, switchDepth: 0, functionDepth: 0,
                           asyncDepth: 0, source: source)
     checkBlock(context, programs.statements)

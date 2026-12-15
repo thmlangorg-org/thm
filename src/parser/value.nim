@@ -38,7 +38,7 @@ type
         vkInt, vkFloat, vkString, vkBool, vkNone,
         vkList, vkDict, vkSet, vkTuple,
         vkFunction, vkNative, vkClass, vkInstance, vkBoundMethod, vkProperty,
-        vkModule
+        vkModule, vkGenerator
 
     Parameter* = object
         name*: string
@@ -114,6 +114,16 @@ type
         name*: string
         path*: string
         namespace*: Table[string, Value]
+    GeneratorObj* = ref object
+        ## A suspended generator frame: the interpreter-owned state lives in a
+        ## hook object (`state`) so this module stays free of interpreter types.
+        ## It is created suspended at the first statement and resumes lazily
+        ## on every `next()` / `for` iteration; nothing is eagerly collected.
+        state*: RootRef
+        ## user-visible generator name for repr / errors
+        name*: string
+        ## true once the generator can never yield again (finished/closed)
+        exhausted*: bool
 
     Value* = object
         case kind*: ValueKind
@@ -149,6 +159,8 @@ type
             propertyValue*: PropertyObj
         of vkModule:
             moduleValue*: ModuleObj
+        of vkGenerator:
+            generatorValue*: GeneratorObj
 
 # ---- container accessors -----------------------------------------------------
 
@@ -214,4 +226,6 @@ proc propertyValue*(propertyObj: PropertyObj): Value =
     Value(kind: vkProperty, propertyValue: propertyObj)
 proc moduleValue*(module: ModuleObj): Value =
     Value(kind: vkModule, moduleValue: module)
+proc generatorValue*(generator: GeneratorObj): Value =
+    Value(kind: vkGenerator, generatorValue: generator)
 

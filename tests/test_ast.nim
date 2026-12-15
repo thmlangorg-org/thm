@@ -1,5 +1,4 @@
 import unittest
-import std/tables
 
 import ../src/parser/lexer
 import ../src/parser/parser
