@@ -2,7 +2,14 @@
 
 
 
-ts = __read__file__("src/thm.nim","wt")
 
-write(ts)
+
+class A do{
+    func __init__(self) do{
+        self.value = "sobuj"
+    }
+}
+
+
+write(A().value)
 

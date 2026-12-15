@@ -3,6 +3,9 @@ nimblecache/
 htmldocs/
 thm
 src/thm
+src/thmlsp
+vscode/node_modules/
+vscode/*.vsix
 test1
 tests/test_ast
 tests/test_lexer

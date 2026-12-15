@@ -193,6 +193,7 @@ type
 
     ClassExpr* = ref object of Expr
         name*: string
+        generics*: seq[string]
         bases*: seq[Expr]
         body*: seq[Expr]
         decorators*: seq[Expr]

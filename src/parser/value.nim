@@ -83,6 +83,7 @@ type
 
     ClassObj* = ref object
         name*: string
+        generics*: seq[string]
         bases*: seq[Value]
         attrs*: Table[string, Value]
         properties*: Table[string, PropertyObj]

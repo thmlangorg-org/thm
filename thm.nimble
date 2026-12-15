@@ -2,11 +2,11 @@
 
 version       = "0.1.0"
 author        = "sbk-developers"
-description   = "A new awesome nimble package"
+description   = "Thm programming language interpreter and language server"
 license       = "MIT"
 srcDir        = "src"
 installExt    = @["nim"]
-bin           = @["thm"]
+bin           = @["thm", "thmlsp"]
 
 
 task test, "Run all test suites":

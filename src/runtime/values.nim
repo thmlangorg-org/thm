@@ -97,10 +97,10 @@ proc originalKey*(key: string): string =
 
 proc compoundId(value: Value): pointer =
     case value.kind
-    of vkList: cast[pointer](value.listValue[0].unsafeAddr)
-    of vkDict: cast[pointer](value.dictValue.unsafeAddr)
-    of vkSet: cast[pointer](value.setValue[0].unsafeAddr)
-    of vkTuple: cast[pointer](value.tupleValue[0].unsafeAddr)
+    of vkList: cast[pointer](value.listData)
+    of vkDict: cast[pointer](value.dictData)
+    of vkSet: cast[pointer](value.setData)
+    of vkTuple: cast[pointer](value.tupleData)
     of vkInstance: cast[pointer](value.instanceValue)
     of vkClass: cast[pointer](value.classValue)
     else: nil
@@ -271,10 +271,10 @@ proc sameIdentity*(leftValue, rightValue: Value): bool =
     if leftValue.kind != rightValue.kind:
         return false
     case leftValue.kind
-    of vkList: sameRefs(leftValue.listValue, rightValue.listValue)
-    of vkDict: sameRefs(leftValue.dictValue, rightValue.dictValue)
-    of vkSet: sameRefs(leftValue.setValue, rightValue.setValue)
-    of vkTuple: sameRefs(leftValue.tupleValue, rightValue.tupleValue)
+    of vkList: leftValue.listData == rightValue.listData
+    of vkDict: leftValue.dictData == rightValue.dictData
+    of vkSet: leftValue.setData == rightValue.setData
+    of vkTuple: leftValue.tupleData == rightValue.tupleData
     of vkInstance: leftValue.instanceValue == rightValue.instanceValue
     of vkClass: leftValue.classValue == rightValue.classValue
     of vkFunction: leftValue.functionValue == rightValue.functionValue
@@ -285,7 +285,13 @@ proc sameIdentity*(leftValue, rightValue: Value): bool =
     else: valuesEqual(leftValue, rightValue)
 
 proc isHashable*(value: Value): bool =
-    value.kind notin {vkList, vkDict, vkSet}
+    case value.kind
+    of vkList, vkDict, vkSet: false
+    of vkTuple:
+        for item in value.tupleValue:
+            if not isHashable(item): return false
+        true
+    else: true
 
 proc hashKey*(value: Value): string =
     ## Canonical key for dict/set. Equal values produce equal keys (1 and 1.0
@@ -293,7 +299,9 @@ proc hashKey*(value: Value): string =
     case value.kind
     of vkInt: "i:" & $value.intValue
     of vkFloat:
-        if value.floatValue == float(int(value.floatValue)):
+        if value.floatValue >= float(low(int)) and
+           value.floatValue < float(high(int)) and
+           value.floatValue == float(int(value.floatValue)):
             "i:" & $int(value.floatValue)
         else:
             "f:" & floatRepr(value.floatValue)
@@ -303,8 +311,9 @@ proc hashKey*(value: Value): string =
     of vkTuple:
         var parts: seq[string] = @[]
         for item in value.tupleValue:
-            parts.add(hashKey(item))
-        "t:(" & parts.join("\x00") & ")"
+            let encoded = hashKey(item)
+            parts.add($encoded.len & ":" & encoded)
+        "t:(" & parts.join("") & ")"
     of vkFunction: "fn:" & $cast[uint](value.functionValue)
     of vkNative: "nf:" & $cast[uint](value.nativeValue)
     of vkClass: "c:" & $cast[uint](value.classValue)

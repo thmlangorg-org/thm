@@ -111,7 +111,8 @@ proc lookupClassValue(self: Interpreter, klass: Value, name: string): Value
 proc iterableItems*(self: Interpreter, value: Value,
                     location: SourceLocation): seq[Value]
 proc typeMatches(self: Interpreter, value: Value, expected: string,
-        classValue: Value): bool
+        classValue: Value, typeVariables: seq[string] = @[],
+        aliasesSeen: seq[string] = @[]): bool
 proc exceptionNameOf(self: Interpreter, value: Value): string
 proc exceptionMessage(self: Interpreter, value: Value): string
 proc raiseWithTrace(self: Interpreter, error: ThmError) {.noreturn.}
@@ -821,11 +822,45 @@ proc evalBinary(self: Interpreter, operatorKind: TokenKind, leftValue,
                             "' and '" & typeName(rightValue) & "'", location)
 
 # ---- equality and comparisons -----------------------------------------------
+proc genericTypeParts(annotation: string): tuple[name: string, arguments: seq[string]] =
+    let text = annotation.strip()
+    let opening = text.find('[')
+    if opening < 0 or not text.endsWith("]"):
+        return (text, @[])
+    result.name = text[0 ..< opening].strip()
+    let contents = text[opening + 1 ..< text.len - 1]
+    var depth = 0
+    var start = 0
+    for index, character in contents:
+        case character
+        of '[': inc depth
+        of ']': dec depth
+        of ',':
+            if depth == 0:
+                result.arguments.add(contents[start ..< index].strip())
+                start = index + 1
+        else: discard
+    if start < contents.len:
+        result.arguments.add(contents[start .. ^1].strip())
+
 proc typeMatches(self: Interpreter, value: Value, expected: string,
-                 classValue: Value): bool =
+                 classValue: Value, typeVariables: seq[string],
+                 aliasesSeen: seq[string]): bool =
     ## Runtime support for annotations and `isinstance`-like checks.
     discard classValue
-    let name = expected.strip()
+    let parsed = genericTypeParts(expected)
+    let name = parsed.name
+    if name in typeVariables:
+        return true
+    let alias = self.lookup("__type__" & name)
+    if alias.found and alias.value.kind == vkString:
+        if name in aliasesSeen:
+            return false
+        for alternative in alias.value.stringValue.split("|"):
+            if self.typeMatches(value, alternative.strip(), noneValue(),
+                                typeVariables, aliasesSeen & @[name]):
+                return true
+        return false
     case name
     of "", "any", "Any": return true
     of "int": return value.kind in {vkInt, vkBool}
@@ -834,9 +869,38 @@ proc typeMatches(self: Interpreter, value: Value, expected: string,
     of "str", "string": return value.kind == vkString
     of "bool", "boolean": return value.kind == vkBool
     of "none", "None": return value.kind == vkNone
-    of "list": return value.kind == vkList
-    of "dict": return value.kind == vkDict
-    of "set": return value.kind == vkSet
+    of "list":
+        if value.kind != vkList: return false
+        if parsed.arguments.len == 0: return true
+        if parsed.arguments.len != 1: return false
+        for item in value.listValue:
+            if not self.typeMatches(item, parsed.arguments[0], noneValue(),
+                                    typeVariables, aliasesSeen):
+                return false
+        return true
+    of "dict":
+        if value.kind != vkDict: return false
+        if parsed.arguments.len == 0: return true
+        if parsed.arguments.len != 2: return false
+        for encoded, item in value.dictValue:
+            let key = if encoded in value.dictData.originals:
+                          value.dictData.originals[encoded]
+                      else: stringValue(originalKey(encoded))
+            if not self.typeMatches(key, parsed.arguments[0], noneValue(),
+                                    typeVariables, aliasesSeen) or
+               not self.typeMatches(item, parsed.arguments[1], noneValue(),
+                                    typeVariables, aliasesSeen):
+                return false
+        return true
+    of "set":
+        if value.kind != vkSet: return false
+        if parsed.arguments.len == 0: return true
+        if parsed.arguments.len != 1: return false
+        for item in value.setValue:
+            if not self.typeMatches(item, parsed.arguments[0], noneValue(),
+                                    typeVariables, aliasesSeen):
+                return false
+        return true
     of "tuple": return value.kind == vkTuple
     of "function", "callable": return value.kind in {vkFunction, vkNative, vkBoundMethod, vkClass}
     of "object": return true
@@ -847,8 +911,62 @@ proc typeMatches(self: Interpreter, value: Value, expected: string,
                    self.isSubclass(value.instanceValue.klass, name)
         return typeName(value) == name
 
+proc expandedAnnotation(self: Interpreter, annotation: string,
+                        aliasesSeen: seq[string] = @[]): string =
+    let parsed = genericTypeParts(annotation)
+    let alias = self.lookup("__type__" & parsed.name)
+    if alias.found and alias.value.kind == vkString and
+       parsed.name notin aliasesSeen:
+        return self.expandedAnnotation(alias.value.stringValue,
+                                       aliasesSeen & @[parsed.name])
+    annotation.strip()
+
+proc typeMismatchDetail(self: Interpreter, value: Value, expected: string,
+                        typeVariables: seq[string] = @[],
+                        aliasesSeen: seq[string] = @[]): string =
+    if self.typeMatches(value, expected, noneValue(), typeVariables):
+        return ""
+    let parsed = genericTypeParts(expected)
+    let alias = self.lookup("__type__" & parsed.name)
+    if alias.found and alias.value.kind == vkString and
+       parsed.name notin aliasesSeen:
+        for alternative in alias.value.stringValue.split("|"):
+            let detail = self.typeMismatchDetail(value, alternative.strip(),
+                typeVariables, aliasesSeen & @[parsed.name])
+            if detail.len > 0: return detail
+    if parsed.name == "list" and value.kind == vkList and
+       parsed.arguments.len == 1:
+        for index, item in value.listValue:
+            let detail = self.typeMismatchDetail(item, parsed.arguments[0],
+                                                  typeVariables, aliasesSeen)
+            if detail.len > 0:
+                return "item at index " & $index & ": " & detail
+    elif parsed.name == "set" and value.kind == vkSet and
+         parsed.arguments.len == 1:
+        for item in value.setValue:
+            let detail = self.typeMismatchDetail(item, parsed.arguments[0],
+                                                  typeVariables, aliasesSeen)
+            if detail.len > 0:
+                return "set item " & repr(item) & ": " & detail
+    elif parsed.name == "dict" and value.kind == vkDict and
+         parsed.arguments.len == 2:
+        for encoded, item in value.dictValue:
+            let key = if encoded in value.dictData.originals:
+                          value.dictData.originals[encoded]
+                      else: stringValue(originalKey(encoded))
+            let keyDetail = self.typeMismatchDetail(key, parsed.arguments[0],
+                                                     typeVariables, aliasesSeen)
+            if keyDetail.len > 0:
+                return "key " & repr(key) & ": " & keyDetail
+            let valueDetail = self.typeMismatchDetail(item, parsed.arguments[1],
+                                                       typeVariables, aliasesSeen)
+            if valueDetail.len > 0:
+                return "value for key " & repr(key) & ": " & valueDetail
+    "expects " & self.expandedAnnotation(expected) & ", got " & typeName(value)
+
 proc checkAnnotation(self: Interpreter, parameterName, expected: string,
-                     value: Value, location: SourceLocation) =
+                     value: Value, location: SourceLocation,
+                     typeVariables: seq[string] = @[]) =
     if expected.len == 0:
         return
     let alternatives = expected.split("|")
@@ -862,10 +980,11 @@ proc checkAnnotation(self: Interpreter, parameterName, expected: string,
                 if alternative.strip() == typeName(value):
                     return
                 continue
-        if self.typeMatches(value, alternative, noneValue()):
+        if self.typeMatches(value, alternative, noneValue(), typeVariables):
             return
-    self.normalizeError("TypeError", "argument '" & parameterName & "' expects " &
-                        expected & ", got " & typeName(value), location)
+    self.normalizeError("TypeError", "argument '" & parameterName & "' " &
+                        self.typeMismatchDetail(value, expected, typeVariables),
+                        location)
 
 # ---- argument binding -------------------------------------------------------
 
@@ -875,6 +994,11 @@ proc bindArguments(self: Interpreter, function: FunctionObj,
                    location: SourceLocation): Environment =
     result = newEnvironment(cast[Environment](function.closureEnvironment))
     let parameters = function.parameters
+    var typeVariables = function.generics
+    if function.ownerClass.kind == vkClass:
+        for name in function.ownerClass.classValue.generics:
+            if name notin typeVariables:
+                typeVariables.add(name)
     var seenKeyword = initTable[string, bool]()
     for keyword in keywords:
         if keyword.name in seenKeyword:
@@ -912,7 +1036,8 @@ proc bindArguments(self: Interpreter, function: FunctionObj,
             break
         elif positionalIndex < positional.len and not seenKeyword.hasKey(parameter.name):
             let value = positional[positionalIndex]
-            self.checkAnnotation(parameter.name, parameter.typeName, value, location)
+            self.checkAnnotation(parameter.name, parameter.typeName, value, location,
+                                 typeVariables)
             result.define(parameter.name, value)
             inc positionalIndex
         elif seenKeyword.hasKey(parameter.name):
@@ -925,7 +1050,8 @@ proc bindArguments(self: Interpreter, function: FunctionObj,
                 if keyword.name == parameter.name:
                     value = keyword.value
                     break
-            self.checkAnnotation(parameter.name, parameter.typeName, value, location)
+            self.checkAnnotation(parameter.name, parameter.typeName, value, location,
+                                 typeVariables)
             result.define(parameter.name, value)
         elif parameter.defaultValue != nil:
             result.define(parameter.name, function.defaults[index])
@@ -1158,7 +1284,8 @@ proc buildClass(self: Interpreter, expr: ClassExpr): Value =
             parentException = base.classValue.name
             if base.classValue.parentException.len > 0:
                 parentException = base.classValue.parentException
-    var klass = ClassObj(name: expr.name, bases: bases, source: self.currentLocation(expr),
+    var klass = ClassObj(name: expr.name, generics: expr.generics,
+                         bases: bases, source: self.currentLocation(expr),
                          isException: isException, parentException: parentException)
     let classObject = classValue(klass)
     ## Compute C3 linearization. A simple concatenation works for single
@@ -1357,8 +1484,121 @@ method visitDictExpr*(self: Interpreter, expr: DictExpr): Value =
     result.dictData.originals = originals
     result
 
+proc substituteTypeVariables(annotation: string,
+        substitutions: Table[string, string]): string =
+    var index = 0
+    while index < annotation.len:
+        if annotation[index].isAlphaAscii or annotation[index] == '_':
+            let start = index
+            inc index
+            while index < annotation.len and
+                  (annotation[index].isAlphaNumeric or annotation[index] == '_'):
+                inc index
+            let identifier = annotation[start ..< index]
+            result.add(if identifier in substitutions:
+                           substitutions[identifier]
+                       else: identifier)
+        else:
+            result.add(annotation[index])
+            inc index
+
+proc typeArgumentName(value: Value): string =
+    case value.kind
+    of vkNative: value.nativeValue.name
+    of vkClass: value.classValue.name
+    of vkString: value.stringValue
+    else: ""
+
+proc specialize(function: FunctionObj,
+        substitutions: Table[string, string]): FunctionObj =
+    result = FunctionObj(
+        name: function.name,
+        parameters: function.parameters,
+        returnType: substituteTypeVariables(function.returnType, substitutions),
+        generics: @[],
+        body: function.body,
+        isAsync: function.isAsync,
+        isGenerator: function.isGenerator,
+        isMethod: function.isMethod,
+        ownerClass: function.ownerClass,
+        source: function.source,
+        closureEnvironment: function.closureEnvironment,
+        defaults: function.defaults,
+        decorators: function.decorators)
+    for index in 0 ..< result.parameters.len:
+        result.parameters[index].typeName = substituteTypeVariables(
+            result.parameters[index].typeName, substitutions)
+
+proc specializeClassMethod(value, owner: Value,
+        substitutions: Table[string, string]): Value =
+    if value.kind != vkFunction:
+        return value
+    var function = specialize(value.functionValue, substitutions)
+    function.ownerClass = owner
+    functionValue(function)
+
 proc evaluateIndex(self: Interpreter, expr: IndexExpr, objectValue: Value,
                    indexValue: Value, location: SourceLocation): Value =
+    if objectValue.kind == vkFunction and
+       objectValue.functionValue.generics.len > 0:
+        let typeArguments = if indexValue.kind == vkTuple:
+                                indexValue.tupleValue
+                            else: @[indexValue]
+        let supplied = typeArguments.len
+        if supplied != objectValue.functionValue.generics.len:
+            self.normalizeError("TypeError", objectValue.functionValue.name &
+                                "() expects " &
+                                $objectValue.functionValue.generics.len &
+                                " generic type argument(s), got " & $supplied,
+                                location)
+        var substitutions = initTable[string, string]()
+        for index, genericName in objectValue.functionValue.generics:
+            let typeName = typeArgumentName(typeArguments[index])
+            if typeName.len == 0:
+                self.normalizeError("TypeError", "generic argument for '" &
+                                    genericName & "' must be a type", location)
+            substitutions[genericName] = typeName
+        return functionValue(specialize(objectValue.functionValue, substitutions))
+    if objectValue.kind == vkClass and objectValue.classValue.generics.len > 0:
+        let typeArguments = if indexValue.kind == vkTuple:
+                                indexValue.tupleValue
+                            else: @[indexValue]
+        if typeArguments.len != objectValue.classValue.generics.len:
+            self.normalizeError("TypeError", "class '" & objectValue.classValue.name &
+                                "' expects " & $objectValue.classValue.generics.len &
+                                " generic type argument(s), got " & $typeArguments.len,
+                                location)
+        var substitutions = initTable[string, string]()
+        for index, typeArgument in typeArguments:
+            let typeName = typeArgumentName(typeArgument)
+            if typeName.len == 0:
+                self.normalizeError("TypeError", "generic class arguments must be types",
+                                    location)
+            substitutions[objectValue.classValue.generics[index]] = typeName
+        let original = objectValue.classValue
+        var specialized = ClassObj(name: original.name, generics: @[],
+            bases: original.bases, attrs: initTable[string, Value](),
+            properties: initTable[string, PropertyObj](), mro: @[],
+            isException: original.isException,
+            parentException: original.parentException, source: original.source)
+        let specializedValue = classValue(specialized)
+        for entry in original.mro:
+            if entry.classValue == original:
+                specialized.mro.add(specializedValue)
+            else:
+                specialized.mro.add(entry)
+        for name, attribute in original.attrs:
+            specialized.attrs[name] = specializeClassMethod(attribute,
+                specializedValue, substitutions)
+        for name, property in original.properties:
+            specialized.properties[name] = PropertyObj(
+                getter: specializeClassMethod(property.getter, specializedValue,
+                                              substitutions),
+                setter: specializeClassMethod(property.setter, specializedValue,
+                                              substitutions),
+                deleter: specializeClassMethod(property.deleter, specializedValue,
+                                               substitutions))
+        return specializedValue
     if objectValue.kind == vkDict:
         let found = dictLookup(objectValue, indexValue)
         if not found.found:
@@ -1783,8 +2023,8 @@ proc annotationMatches(self: Interpreter, value: Value, annotation: string): boo
 proc finishAssignment(self: Interpreter, expr: AssignmentExpr, value: Value,
                       location: SourceLocation): Value =
     if expr.typeName.len > 0 and not self.annotationMatches(value, expr.typeName):
-        self.normalizeError("TypeError", "variable '" & expr.name & "' expects " &
-                            expr.typeName & ", got " & typeName(value), location)
+        self.normalizeError("TypeError", "variable '" & expr.name & "' " &
+            self.typeMismatchDetail(value, expr.typeName), location)
     if expr.target != nil and not (expr.target of IdentifierExpr):
         self.assignTarget(expr.target, value, location)
     else:

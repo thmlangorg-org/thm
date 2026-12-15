@@ -669,6 +669,13 @@ proc parseClassExpression(self: var Parser, start: Token,
                           decorators: seq[Expr] = @[]): Expr =
     self.expect(TokenKind.Class, "Expected 'class'")
     let name = self.parseName("Expected a class name")
+    var generics: seq[string] = @[]
+    if self.match(TokenKind.LBracket):
+        if self.tok.kind != TokenKind.RBracket:
+            generics.add(self.parseName("Expected generic parameter"))
+            while self.match(TokenKind.Comma):
+                generics.add(self.parseName("Expected generic parameter"))
+        self.expect(TokenKind.RBracket, "Expected ']' after generic parameters")
     var bases: seq[Expr] = @[]
     if self.match(TokenKind.LParen):
         while self.tok.kind != TokenKind.RParen and self.tok.kind != TokenKind.Eof:
@@ -701,7 +708,8 @@ proc parseClassExpression(self: var Parser, start: Token,
             body.add(self.parseStatement())
         skipSeparators(self)
     self.expect(TokenKind.RBrace, "Expected '}' at the end of the class body")
-    result = ClassExpr(name: name, bases: bases, body: body, decorators: decorators)
+    result = ClassExpr(name: name, generics: generics, bases: bases,
+                       body: body, decorators: decorators)
     result.sourceLoc = self.locationOf(start)
 
 # ---- expression operators ---------------------------------------------------
@@ -943,6 +951,7 @@ proc buildFString(self: var Parser, token: Token): Expr =
 proc parseBraceLiteral(self: var Parser): Expr =
     let start = self.tok
     self.expect(TokenKind.LBrace, "Expected '{'")
+    skipSeparators(self)
     if self.tok.kind == TokenKind.RBrace:
         self.advance()
         return DictExpr(keys: @[], values: @[])
@@ -962,6 +971,7 @@ proc parseBraceLiteral(self: var Parser): Expr =
             isDict = true
     if isDict:
         let value = self.parseExpression()
+        skipSeparators(self)
         if self.tok.kind == TokenKind.For:
             ## dict comprehension `{k: v for x in xs}`: a bare identifier key
             ## is an expression here, not the `{key: value}` string shorthand
@@ -975,6 +985,7 @@ proc parseBraceLiteral(self: var Parser): Expr =
         var keys: seq[Expr] = @[firstKey]
         var values: seq[Expr] = @[value]
         while self.match(TokenKind.Comma):
+            skipSeparators(self)
             if self.tok.kind == TokenKind.RBrace:
                 break
             if self.tok.kind == TokenKind.Identifier and self.peekKind() == TokenKind.Colon:
@@ -985,6 +996,7 @@ proc parseBraceLiteral(self: var Parser): Expr =
                 keys.add(self.parseExpression())
                 self.expect(TokenKind.Colon, "Expected ':' in a dictionary entry")
             values.add(self.parseExpression())
+            skipSeparators(self)
         self.expect(TokenKind.RBrace, "Expected '}' at the end of the dictionary")
         return DictExpr(keys: keys, values: values)
     if self.tok.kind == TokenKind.For:
@@ -993,10 +1005,13 @@ proc parseBraceLiteral(self: var Parser): Expr =
         self.expect(TokenKind.RBrace, "Expected '}' at the end of the set comprehension")
         return comprehension
     var elements: seq[Expr] = @[firstKey]
+    skipSeparators(self)
     while self.match(TokenKind.Comma):
+        skipSeparators(self)
         if self.tok.kind == TokenKind.RBrace:
             break
         elements.add(self.parseExpression())
+        skipSeparators(self)
     self.expect(TokenKind.RBrace, "Expected '}' at the end of the set")
     discard start
     SetExpr(elements: elements)
