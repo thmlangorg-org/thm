@@ -136,6 +136,7 @@ let englishKeywords = {
     "break": TokenKind.Break,
     "continue": TokenKind.Continue,
     "func": TokenKind.Function,
+    "fn": TokenKind.Function,
     "async": TokenKind.Async,
     "await": TokenKind.Await,
     "super": TokenKind.Super,

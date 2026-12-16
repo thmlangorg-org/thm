@@ -6,8 +6,6 @@
 # callers only need a single import.
 #
 
-import std/os
-import std/tables
 
 import ./core
 import ../parser/lexer

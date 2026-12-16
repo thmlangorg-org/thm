@@ -1,5 +1,6 @@
 import std/unittest
 import std/os
+import std/osproc
 import std/times
 import ../src/interpreter/interp
 
@@ -121,3 +122,19 @@ second.value + count
         writeFile(broken, "answer = 42\n")
         let values = interpreter.interpretSource("import broken\nbroken.answer\n", main)
         check values[^1].intValue == 42
+
+    test "native shared libraries load as cached Thm modules":
+        when defined(linux):
+            let compiler = findExe("cc")
+            if compiler.len > 0:
+                let root = freshRoot("native_import")
+                let library = root / "native_demo.so"
+                let cSource = root / "native_demo.c"
+                writeFile(cSource, "const char *thm_init(void) { return " &
+                    "\"func answer() { return 42 }\\n\"; }\\n")
+                let buildCommand = quoteShell(compiler) & " -shared -fPIC -o " &
+                    quoteShell(library) & " & quoteShell(cSource)
+                check execShellCmd(buildCommand) == 0
+                let main = root / "main.thm"
+                writeFile(main, "import native_demo\nnative_demo.answer()\n")
+                check runFile(main)[^1].intValue == 42

@@ -64,6 +64,10 @@ type
         isGenerator*: bool
         ## methods declared in a class body receive the instance first
         isMethod*: bool
+        ## method declared without an explicit leading `self` parameter:
+        ## `func greet(name: str)` inside a class body receives an implicit
+        ## `self` (like Python's `self`-less method style in this language)
+        injectSelf*: bool
         ## class whose body declares the method (used by `super`)
         ownerClass*: Value
         source*: SourceLocation
@@ -80,6 +84,12 @@ type
         name*: string
         fn*: NativeFn
         receiver*: Value
+        ## native functions installed as class methods receive the receiver
+        ## (instance, or class for `@classmethod`) separately from the
+        ## positional arguments. See `modules/native_abi`.
+        isMethod*: bool
+        isStatic*: bool
+        isClassMethod*: bool
 
     ClassObj* = ref object
         name*: string

@@ -1,4 +1,4 @@
 {
     "editor.inlineSuggest.enabled": true,
-    "CodeGPT.apiKey": "Ollama"
+    "CodeGPT.apiKey": "CodeGPT Plus Beta"
 }

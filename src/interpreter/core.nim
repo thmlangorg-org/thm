@@ -32,10 +32,12 @@ import ../runtime/errors
 import ../runtime/methods
 import ../modules/builtins as builtinModule
 import ../modules/sys as builtinSysModule
+import ../modules/native_abi
 import ../semantic/validate as semantic
 export semantic
 export environment
 
+import ../modules/register
 
 
 var controlCRequested = false
@@ -1187,11 +1189,16 @@ proc executeFunction(self: Interpreter, function: FunctionObj, arguments: seq[Va
                      location: SourceLocation,
                      methodReceiver: Value = noneValue()): Value =
     var positional = arguments
-    if function.isMethod and methodReceiver.kind != vkNone:
+    if function.isMethod and methodReceiver.kind != vkNone and
+            not function.injectSelf:
         var withReceiver = @[methodReceiver]
         withReceiver.add(positional)
         positional = withReceiver
     let callEnvironment = self.bindArguments(function, positional, keywords, location)
+    if function.injectSelf and methodReceiver.kind != vkNone:
+        ## `func greet(name: str)` inside a class body: `self` is bound implicitly
+        ## so the method body can use `self.field` without declaring it.
+        callEnvironment.define("self", methodReceiver)
     if function.isGenerator:
         ## A generator function does not run its body: it returns a suspended
         ## generator object. The body executes lazily, one resume at a time.
@@ -1229,6 +1236,8 @@ proc makeFunction(self: Interpreter, expr: FunctionExpr): Value =
     var function = FunctionObj(
         name: expr.name,
         isMethod: expr.isMethod,
+        injectSelf: expr.isMethod and
+            (expr.parameters.len == 0 or expr.parameters[0].name != "self"),
         parameters: expr.parameters,
         returnType: expr.returnType,
         generics: expr.generics,
@@ -1260,6 +1269,20 @@ proc staticMethod(function: Value): Value =
 
 # ---- call dispatch ----------------------------------------------------------
 
+proc invokeNativeMethod(native: NativeObj, receiver: Value,
+                        arguments: seq[Value],
+                        keywords: seq[tuple[name: string, value: Value]]): Value = 
+    ## Runs a native class method/classmethod with its receiver available to
+    ## the C callback through `thm_args_receiver`. Static methods and plain
+    ## native functions never see a receiver.
+    if receiver.kind != vkNone and native.isMethod and not native.isStatic:
+        native_abi.setNativeReceiver(receiver, true)
+        try:
+            return native.fn(nil, arguments, keywords)
+        finally:
+            native_abi.setNativeReceiver(noneValue(), false)
+    native.fn(nil, arguments, keywords)
+
 proc callValue*(self: Interpreter, callee: Value, arguments: seq[Value],
                 location: SourceLocation): Value =
     case callee.kind
@@ -1274,6 +1297,9 @@ proc callValue*(self: Interpreter, callee: Value, arguments: seq[Value],
             self.instantiate(bound.function, arguments, @[], location)
         elif bound.function.kind == vkFunction:
             self.executeFunction(bound.function.functionValue, arguments, @[], location)
+        elif bound.function.kind == vkNative:
+            invokeNativeMethod(bound.function.nativeValue, bound.receiver,
+                               arguments, @[])
         else:
             self.callValue(bound.function, arguments, location)
     of vkClass:
@@ -1296,6 +1322,12 @@ proc instantiate(self: Interpreter, klass: Value, arguments: seq[Value],
         if constructor.kind == vkFunction:
             discard self.executeFunction(constructor.functionValue, arguments,
                                          keywords, location, instance)
+        elif constructor.kind == vkNative:
+            try:
+                discard invokeNativeMethod(constructor.nativeValue, instance,
+                                           arguments, keywords)
+            except ValueError as error:
+                self.rethrow(error, location)
         return instance
     var instance = instanceValue(InstanceObj(klass: klass, fields: fields,
                                              superReceiver: noneValue()))
@@ -1303,6 +1335,12 @@ proc instantiate(self: Interpreter, klass: Value, arguments: seq[Value],
     if constructor.kind == vkFunction:
         discard self.executeFunction(constructor.functionValue, arguments,
                                      keywords, location, instance)
+    elif constructor.kind == vkNative:
+        try:
+            discard invokeNativeMethod(constructor.nativeValue, instance,
+                                       arguments, keywords)
+        except ValueError as error:
+            self.rethrow(error, location)
     elif arguments.len > 0 or keywords.len > 0:
         self.normalizeError("TypeError", klass.classValue.name & "() takes no arguments",
                             location)
@@ -1347,11 +1385,20 @@ proc invoke(self: Interpreter, callee: Value, arguments: seq[Value],
         if bound.function.kind == vkFunction:
             return self.executeFunction(bound.function.functionValue, arguments, keywords,
                                         location)
+        if bound.function.kind == vkNative:
+            try:
+                return invokeNativeMethod(bound.function.nativeValue, bound.receiver,
+                                          arguments, keywords)
+            except ValueError as error:
+                self.rethrow(error, location)
         return self.callValue(bound.function, arguments, location)
     if callee.kind == vkFunction:
         return self.executeFunction(callee.functionValue, arguments, keywords, location)
     if callee.kind == vkNative:
-        return callee.nativeValue.fn(RootRef(self), arguments, keywords)
+        try:
+            return callee.nativeValue.fn(RootRef(self), arguments, keywords)
+        except ValueError as error:
+            self.rethrow(error, location)
     if callee.kind == vkClass:
         return self.instantiate(callee, arguments, keywords, location)
     self.normalizeError("TypeError", "'" & typeName(callee) & "' object is not callable",
@@ -1626,6 +1673,7 @@ proc specialize(function: FunctionObj,
         isAsync: function.isAsync,
         isGenerator: function.isGenerator,
         isMethod: function.isMethod,
+        injectSelf: function.injectSelf,
         ownerClass: function.ownerClass,
         source: function.source,
         closureEnvironment: function.closureEnvironment,
@@ -2476,9 +2524,12 @@ method visitClassExpr*(self: Interpreter, expr: ClassExpr): Value =
 
 method visitTypeDefExpr*(self: Interpreter, expr: TypeDefExpr): Value =
     ## `typedef Name = int | str` records a name usable in annotations; it has
-    ## no runtime value of its own.
-    self.globals.define("__type__" & expr.name,
-                        stringValue(expr.unionTypes.join(" | ")))
+    ## no runtime value of its own. The alias lives in the scope where it is
+    ## declared, so a typedef in a module is visible to that module's
+    ## functions (their closures capture the module environment) without
+    ## leaking into other modules or the global scope.
+    self.environment.define("__type__" & expr.name,
+                            stringValue(expr.unionTypes.join(" | ")))
     noneValue()
 
 method visitImportExpr*(self: Interpreter, expr: ImportExpr): Value =
@@ -3303,6 +3354,10 @@ proc getAttribute(self: Interpreter, objectValue: Value, attribute: string,
             if found.kind == vkFunction and found.functionValue.isMethod:
                 return boundValue(BoundMethodObj(function: found,
                                                  receiver: instance.superReceiver))
+            if found.kind == vkNative and found.nativeValue.isMethod and
+                    not found.nativeValue.isStatic:
+                return boundValue(BoundMethodObj(function: found,
+                        receiver: instance.superReceiver))
             return found
         let property = findProperty(instance.klass, attribute)
         if property != nil:
@@ -3319,6 +3374,13 @@ proc getAttribute(self: Interpreter, objectValue: Value, attribute: string,
         # a method is a descriptor: bind the receiver unless static
         if found.kind == vkBoundMethod and found.boundValue.isStatic:
             return found
+        if found.kind == vkNative and found.nativeValue.isMethod and
+                not found.nativeValue.isStatic:
+            if found.nativeValue.isClassMethod:
+                return boundValue(BoundMethodObj(function: found,
+                        receiver: instance.klass))
+            return boundValue(BoundMethodObj(function: found,
+                    receiver: objectValue))
         if found.kind == vkFunction and found.functionValue.isMethod:
             return boundValue(BoundMethodObj(function: found,
                     receiver: objectValue))
@@ -3333,6 +3395,14 @@ proc getAttribute(self: Interpreter, objectValue: Value, attribute: string,
             self.normalizeError("AttributeError", "type object '" & objectValue.classValue.name &
                                 "' has no attribute '" & attribute & "'", location)
         if found.kind == vkBoundMethod and found.boundValue.isClassMethod:
+            return found
+        if found.kind == vkNative and found.nativeValue.isMethod:
+            if found.nativeValue.isStatic:
+                return found
+            if found.nativeValue.isClassMethod:
+                return boundValue(BoundMethodObj(function: found,
+                        receiver: objectValue))
+            ## instance method reached through the class: no receiver bound
             return found
         if found.kind == vkFunction:
             return staticMethod(found)
@@ -3392,16 +3462,32 @@ proc loadModule(self: Interpreter, path: string, moduleName: string,
         return self.modules[path]
     if path.len == 0:
         self.normalizeError("ImportError", "cannot resolve module '" & moduleName & "'", location)
+    let native = isNativeLibrary(path)
+    var builder: ThmModuleBuilder = nil
     var source: string
-    try:
-        source = readFile(path)
-    except IOError as error:
-        self.normalizeError("ImportError", "cannot read module '" & moduleName & "': " &
-                            error.msg, location)
-    var lexer = newLexer(source, path)
-    var parser = newParser(lexer.tokenize(), path)
-    let programs = parser.parse()
-    semantic.validate(programs, path, source)
+    if native:
+        let globals = self.globals
+        let lookup = proc(name: string): Value =
+            let found = globals.lookup(name)
+            if found.found: found.value else: noneValue()
+        try:
+            builder = loadNativeModule(path, moduleName, lookup)
+        except CatchableError as error:
+            self.normalizeError("ImportError", "cannot load module '" & moduleName &
+                                "': " & error.msg, location)
+        source = builder.sources.join("\n")
+    else:
+        try:
+            source = readFile(path)
+        except CatchableError as error:
+            self.normalizeError("ImportError", "cannot load module '" & moduleName &
+                                "': " & error.msg, location)
+    var programs: Programs
+    if source.len > 0:
+        var lexer = newLexer(source, path)
+        var parser = newParser(lexer.tokenize(), path)
+        programs = parser.parse()
+        semantic.validate(programs, path, source)
     let savedEnvironment = self.environment
     let savedFile = self.filePath
     let moduleEnvironment = newEnvironment(self.globals)
@@ -3412,7 +3498,14 @@ proc loadModule(self: Interpreter, path: string, moduleName: string,
     self.environment = moduleEnvironment
     self.filePath = path
     try:
-        discard self.executeSource(programs.statements, source)
+        if builder != nil:
+            for name, value in builder.exports:
+                moduleEnvironment.define(name, value)
+            for name, typeExpression in builder.typeAliases:
+                moduleEnvironment.define("__type__" & name,
+                                         stringValue(typeExpression))
+        if source.len > 0:
+            discard self.executeSource(programs.statements, source)
         self.modules[path] = moduleValue
     except CatchableError as error:
         self.modules.del(path)
@@ -3424,6 +3517,11 @@ proc loadModule(self: Interpreter, path: string, moduleName: string,
         self.filePath = savedFile
     for name, value in moduleEnvironment.values:
         if not name.startsWith("_"):
+            module.namespace[name] = value
+    if builder != nil:
+        ## Native exports are always part of the namespace even if the module
+        ## also returned Thm source (e.g. wrappers defined in Thm).
+        for name, value in builder.exports:
             module.namespace[name] = value
     moduleValue
 

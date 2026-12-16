@@ -1616,7 +1616,15 @@ proc parseSimpleStatement(self: var Parser): Expr =
         result = AssignmentExpr(name: "", value: self.parseExpression(),
                                 operatorKind: operatorToken, target: pattern)
     of TokenKind.Identifier:
-        if self.peekKind() == TokenKind.Colon:
+        if start.value == "type" and self.peekKind() == TokenKind.Identifier and
+                self.peekKind(1) == TokenKind.Assign:
+            ## `type Label = str` is an alias of `typedef Label = str`.
+            self.advance()
+            let name = self.parseName("Expected a type name")
+            self.expect(TokenKind.Assign, "Expected '=' in a type alias")
+            result = TypeDefExpr(name: name, unionTypes: @[self.parseTypeExpression()])
+            result.sourceLoc = self.locationOf(start)
+        elif self.peekKind() == TokenKind.Colon:
             # typed declaration: name:type = value
             let nameToken = self.tok
             self.advance()

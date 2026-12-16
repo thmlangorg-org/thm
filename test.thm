@@ -1,10 +1,6 @@
 
+import fs
 
-from test_lib import change,py
+text = fs.read_file("thm")
 
-
-
-typedef myList = list[int]
-
-
-ls:myList = [20,30]
+write(text)
