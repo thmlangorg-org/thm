@@ -5,9 +5,7 @@ thm
 thmlsp
 src/thm
 src/thmlsp
-vscode-thm/node_modules/
-vscode-thm/*.vsix
-test1
+vscode-thm
 tests/test_ast
 tests/test_lexer
 tests/test_parser
