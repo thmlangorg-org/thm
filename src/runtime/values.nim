@@ -192,20 +192,13 @@ proc repr*(value: Value): string =
     reprImpl(value, seen)
 
 proc valueToString*(value: Value): string =
-    ## `str(value)`: strings are returned unquoted, numbers use Bangla digits,
+    ## `str(value)`: strings are returned unquoted, numbers use ASCII digits,
     ## and other values use their regular representation.
     if value.kind == vkString: return value.stringValue
     if value.kind == vkNone: return "none"
     if value.kind == vkInt or value.kind == vkFloat:
-        let ascii = if value.kind == vkInt: $value.intValue
-                    else: floatRepr(value.floatValue)
-        const banglaDigits = ["০", "১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯"]
-        for ch in ascii:
-            if ch in {'0'..'9'}:
-                result.add(banglaDigits[ord(ch) - ord('0')])
-            else:
-                result.add(ch)
-        return
+        return if value.kind == vkInt: $value.intValue
+               else: floatRepr(value.floatValue)
     repr(value)
 
 proc containerIdentity(value: Value): uint =

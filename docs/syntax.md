@@ -50,7 +50,16 @@ func add(a:int, b:int):int do {
 ফাংশন যোগ(ক:int, খ:int):int কর {
     ফেরত ক + খ
 }
+
+double = func(value) do {
+    return value * 2
+}
+double(4)
 ```
+
+Anonymous functions use the same block body and parameter rules as named
+functions. They can be assigned, returned, or passed as arguments. The old
+`lambda x: expression` form is not part of Thm.
 
 Parameter forms: positional parameters with optional defaults, `*args`
 (variadic positional), a bare `*` (keyword-only separator), keyword-only

@@ -23,6 +23,7 @@ task test, "Run all test suites":
 
 task build, "Build the THM executable":
   exec "nim c -d:release src/thm.nim"
+  exec "nim c -d:release src/thmlsp.nim"
 
 
 # Dependencies

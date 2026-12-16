@@ -69,6 +69,12 @@ f(1) * 10 + f(1, b=10)
         check runSource("func f() do {\n    return 5\n}\nf()")[^1].intValue == 5
         check runSource("func f(a,) do {\n    return a\n}\nf(4)")[^1].intValue == 4
 
+    test "anonymous func expressions can be passed and called":
+        let results = runSource("apply = func(callback, value) do {\n" &
+            "    return callback(value)\n}\n" &
+            "apply(func(item) do { return item * 2 }, 6)")
+        check results[^1].intValue == 12
+
     test "parameters must be unique across forms":
         expect CatchableError:
             discard runSource("func f(a, *a) do {\n    return a\n}")

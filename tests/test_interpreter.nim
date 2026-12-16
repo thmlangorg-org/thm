@@ -30,6 +30,22 @@ y
 """)
         check results[^1].intValue == 20
 
+    test "dictionary unpacking merges mappings at runtime":
+        let results = runSource("base = {\"a\": 1}\nmerged = {**base, \"b\": 2}\nmerged[\"a\"] + merged[\"b\"]")
+        check results[^1].intValue == 3
+
+    test "list slice assignment supports resizing and extended slices":
+        let results = runSource("items = [0, 1, 2, 3]\nitems[1:3] = [8, 9, 10]\n" &
+                                "items[::2] = [5, 6, 7]\nitems")
+        check results[^1].listValue.len == 5
+        check results[^1].listValue[0].intValue == 5
+        check results[^1].listValue[1].intValue == 8
+        check results[^1].listValue[2].intValue == 6
+        check results[^1].listValue[3].intValue == 10
+        check results[^1].listValue[4].intValue == 7
+        expect CatchableError:
+            discard runSource("items = [0, 1, 2]\nitems[::2] = [8]")
+
     test "Nim backend can register global and module built-ins":
         let results = runSource("""
 import backend_demo as demo

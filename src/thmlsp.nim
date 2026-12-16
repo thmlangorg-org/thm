@@ -2,21 +2,25 @@
 # Language Server Protocol implementation for Thm.
 #
 
-import std/[json, options, sequtils, strutils, tables, unicode]
+import std/[json, options, sequtils, strutils, tables, unicode, os]
 import parser/[lexer, parser, token]
 import errors/error as errorModule
 import semantic/validate
+import semantic/analyzer
 
 type Document = object
     text: string
     version: int
 
 var documents = initTable[string, Document]()
+var analysis = newAnalysis()
+var analyzerEnabled = false
+var initialRoots: seq[string] = @[]
 
 const keywordWords = [
     "and", "as", "async", "await", "break", "case", "class", "continue",
     "default", "do", "elif", "else", "except", "false", "finally", "for",
-    "from", "func", "global", "if", "import", "in", "is", "lambda", "none",
+    "from", "func", "global", "if", "import", "in", "is", "none",
     "nonlocal", "not", "or", "pass", "raise", "return", "static", "staticfunc", "super",
     "switch", "true", "try", "typedef", "while", "yield",
     "এবং", "অন্যথায়", "অবশেষ", "আনয়ন", "উত্থাপন", "কর", "করো",
@@ -24,7 +28,7 @@ const keywordWords = [
     "যতক্ষণ", "যখন", "ক্লাস", "শ্রেণি", "শ্রেনি", "শূন্য", "শুন্য", "সত্য", "সুপার",
     "ধরন", "ধরা", "না", "নহলে", "প্রয়োগ", "প্রচলিত", "ফাংশন", "ফেরত",
     "ফিরত", "বৈশ্বিক", "ভাঙ", "ভাঙা", "মধ্যে", "মধ্যেনয়", "মিথ্যা",
-    "হয়", "হয়না", "অপেক্ষা", "অপেক্ষিত", "সমকালীন", "ল্যাম্বডা",
+    "হয়", "হয়না", "অপেক্ষা", "অপেক্ষিত", "সমকালীন",
     "টাইপ", "স্থির", "সুইচ", "নির্বাচন", "কেস", "ক্ষেত্র", "ডিফল্ট",
     "পূর্বনির্ধারিত"
 ]
@@ -143,6 +147,148 @@ proc positionOffset(source: string, position: JsonNode): int =
     let lineNo = asInt(position, "line")
     let character = asInt(position, "character")
     utf16ColumnToOffset(source, lineNo, character)
+
+proc decodeUrl*(text: string): string =
+    ## Percent-decodes a file URI path (`%20` -> space).
+    var index = 0
+    while index < text.len:
+        if text[index] == '%' and index + 2 < text.len:
+            try:
+                result.add(chr(parseHexInt(text[index + 1 .. index + 2])))
+                index += 3
+                continue
+            except ValueError:
+                discard
+        result.add(text[index])
+        inc index
+
+proc uriPath(uri: string): string =
+    if uri.startsWith("file://"):
+        var path = uri[7 .. ^1]
+        if path.startsWith("localhost/"): path = path[10 .. ^1]
+        try:
+            return decodeUrl(path)
+        except CatchableError:
+            return path
+    ""
+
+proc ensureAnalyzer() =
+    ## Configures the analyzer with the server's search paths (workspace
+    ## roots, initializationOptions and the standard Thm library folders).
+    if analyzerEnabled: return
+    analyzerEnabled = true
+    var paths: seq[string] = @[]
+    for root in initialRoots:
+        if root.len == 0: continue
+        paths.add(root)
+        for sub in ["lib", "stdlib", "src" / "modules"]:
+            let candidate = root / sub
+            if dirExists(candidate) and candidate notin paths: paths.add(candidate)
+    let cwd = getCurrentDir()
+    for candidate in [cwd, cwd / "lib", cwd / "src" / "modules",
+                      cwd / "stdlib", getHomeDir() / ".thm" / "lib",
+                      getAppDir() / "lib"]:
+        if dirExists(candidate) and candidate notin paths: paths.add(candidate)
+    analysis.setSearchPaths(paths)
+
+proc syncDocument(uri: string) =
+    if uri in documents:
+        ensureAnalyzer()
+        discard analysis.openDocument(uri, documents[uri].text)
+
+proc toLspRange(line, column, endLine, endColumn: int): JsonNode =
+    ## The analyzer reports 1-based byte columns; LSP counts UTF-16 units.
+    let startLine = max(line - 1, 0)
+    let finishLine = max(endLine - 1, startLine)
+    %*{"start": {"line": startLine, "character": max(column - 1, 0)},
+       "end": {"line": finishLine, "character": max(endColumn - 1, 0)}}
+
+proc analyzerPosition(source: string, position: JsonNode): tuple[line, column: int] =
+    ## Converts an LSP position (0-based line, UTF-16 character) to analyzer
+    ## coordinates (1-based line, byte column).
+    let line = asInt(position, "line")
+    let character = asInt(position, "character")
+    let bounds = lineBounds(source, line)
+    let offset = utf16ColumnToOffset(source, line, character)
+    (line + 1, max(offset - bounds.first + 1, 1))
+
+proc completionResponse(source: string, uri: string, position: JsonNode): JsonNode =
+    let (line, column) = analyzerPosition(source, position)
+    var items = newJArray()
+    for entry in completionQuery(analysis, uri, source, line - 1, column - 1):
+        var item = %*{"label": entry.label, "kind": entry.kind}
+        if entry.detail.len > 0: item["detail"] = %newJString(entry.detail)
+        if entry.documentation.len > 0:
+            item["documentation"] = %*{"kind": "markdown", "value": entry.documentation}
+        items.add(item)
+    %*{"isIncomplete": false, "items": items}
+
+proc hoverResponse(source: string, uri: string, position: JsonNode): JsonNode =
+    let (line, column) = analyzerPosition(source, position)
+    let found = hoverQuery(analysis, uri, line - 1, column - 1)
+    if found.contents.len == 0: return newJNull()
+    var hover = %*{"contents": {"kind": "markdown", "value": found.contents}}
+    if found.hasRange:
+        hover["range"] = toLspRange(found.startLine + 1, found.startColumn + 1,
+                                    found.endLine + 1, found.endColumn + 1)
+    hover
+
+proc locationArray(items: seq[tuple[uri: string, line, column, endLine, endColumn: int]]):
+        JsonNode =
+    result = newJArray()
+    for location in items:
+        result.add(%*{"uri": location.uri,
+            "range": toLspRange(location.line + 1, location.column + 1,
+                                location.endLine + 1, location.endColumn + 1)})
+
+proc definitionResponse(uri: string, position: JsonNode): JsonNode =
+    let source = documents[uri].text
+    let (line, column) = analyzerPosition(source, position)
+    let found = definitionQuery(analysis, uri, line - 1, column - 1)
+    if found.isNone: return newJNull()
+    let location = found.get
+    %*{"uri": location.uri,
+       "range": toLspRange(location.line + 1, location.column + 1,
+                           location.endLine + 1, location.endColumn + 1)}
+
+proc referencesResponse(uri: string, position: JsonNode, params: JsonNode): JsonNode =
+    let source = documents[uri].text
+    let (line, column) = analyzerPosition(source, position)
+    let context = if params.hasKey("context"): params["context"] else: newJObject()
+    let includeDeclaration = context.kind == JObject and
+        context.hasKey("includeDeclaration") and
+        context["includeDeclaration"].kind == JBool and
+        context["includeDeclaration"].getBool
+    locationArray(referencesQuery(analysis, uri, line - 1, column - 1,
+                                  includeDeclaration))
+
+proc signatureResponse(uri: string, position: JsonNode): JsonNode =
+    let source = documents[uri].text
+    let (line, column) = analyzerPosition(source, position)
+    let (signature, active) = signatureQuery(analysis, uri, line - 1, column - 1)
+    if signature.isNone: return newJNull()
+    let info = signature.get
+    var parameters = newJArray()
+    for parameter in info.parameters:
+        parameters.add(%*{"label": parameter})
+    %*{"signatures": [{"label": info.label, "parameters": parameters}],
+       "activeSignature": 0, "activeParameter": active}
+
+proc symbolsResponse(uri: string): JsonNode =
+    result = newJArray()
+    proc convert(symbol: DocumentSymbolInfo): JsonNode =
+        var node = %*{"name": symbol.name, "kind": symbol.kind,
+            "range": toLspRange(symbol.line + 1, symbol.column + 1,
+                                symbol.endLine + 1, symbol.endColumn + 1),
+            "selectionRange": toLspRange(symbol.line + 1, symbol.column + 1,
+                                         symbol.endLine + 1, symbol.endColumn + 1)}
+        if symbol.children.len > 0:
+            var children = newJArray()
+            for child in symbol.children: children.add(convert(child))
+            node["children"] = children
+        node
+    for symbol in documentSymbolsQuery(analysis, uri):
+        result.add(convert(symbol))
 
 proc tokenizeForFeatures(source, uri: string): seq[Token]
 
@@ -287,7 +433,9 @@ proc diagnostic(source, uri: string): JsonNode =
         if error.line > 0:
             let bounds = lineBounds(source, line)
             let tokenStart = min(bounds.first + max(error.column - 1, 0), bounds.last)
-            let tokenEnd = min(tokenStart + runeLenAt(source, tokenStart), bounds.last)
+            let tokenLength = if tokenStart < source.len:
+                                  runeLenAt(source, tokenStart) else: 1
+            let tokenEnd = min(tokenStart + tokenLength, bounds.last)
             let endColumn = max(tokenStart, tokenEnd)
             finish = %*{"line": line, "character": utf16Length(
                 source[bounds.first ..< endColumn])}
@@ -374,9 +522,225 @@ proc isDeclaration(tokens: seq[Token], index: int): tuple[yes: bool, kind: int] 
             inc cursor
     (false, 13)
 
-proc completionItems(source: string, tokens: seq[Token],
+proc matching(tokens: seq[Token], opening: int): int =
+    if opening < 0 or opening >= tokens.len: return -1
+    let closeKind = case tokens[opening].kind
+        of LBrace: RBrace
+        of LBracket: RBracket
+        of LParen: RParen
+        else: return -1
+    var depth = 0
+    for i in opening ..< tokens.len:
+        if tokens[i].kind == tokens[opening].kind: inc depth
+        elif tokens[i].kind == closeKind:
+            dec depth
+            if depth == 0: return i
+    -1
+
+proc dictKeys(tokens: seq[Token], opening: int): seq[string] =
+    let close = matching(tokens, opening)
+    if close < 0: return
+    var i = opening + 1
+    while i < close:
+        if tokens[i].kind in {Identifier, String} and i + 1 < close and
+           tokens[i + 1].kind == Colon:
+            var key = tokens[i].value
+            if tokens[i].kind == String and key.len >= 2:
+                key = key[1 .. ^2]
+            if key notin result: result.add(key)
+            i += 2
+            if i < close and tokens[i].kind in {LBrace, LBracket, LParen}:
+                let endIndex = matching(tokens, i)
+                if endIndex > i: i = endIndex
+        elif tokens[i].kind in {LBrace, LBracket, LParen}:
+            let endIndex = matching(tokens, i)
+            if endIndex > i: i = endIndex
+        inc i
+
+proc classMembers(tokens: seq[Token], name: string): seq[string] =
+    for i in 1 ..< tokens.len:
+        if tokens[i].kind == Identifier and tokens[i].value == name and
+           tokens[i - 1].kind == Class:
+            var body = i + 1
+            while body < tokens.len and tokens[body].kind != LBrace and
+                  tokens[body].kind notin {Newline, Eof}: inc body
+            if body >= tokens.len or tokens[body].kind != LBrace: return
+            let finish = matching(tokens, body)
+            if finish < 0: return
+            for j in body + 1 ..< finish:
+                if tokens[j].kind == Identifier and j > 0 and
+                   tokens[j - 1].kind == Function and tokens[j].value notin result:
+                    result.add(tokens[j].value)
+                if tokens[j].kind == Identifier and j > 1 and
+                   tokens[j - 1].kind == Dot and tokens[j - 2].value == "self" and
+                   tokens[j].value notin result:
+                    result.add(tokens[j].value)
+            return
+
+proc membersFor(tokens: seq[Token], root: string, path: seq[string]): seq[string] =
+    var className = ""
+    for i in 0 ..< tokens.len - 2:
+        if tokens[i].kind == Identifier and tokens[i].value == root and
+           tokens[i + 1].kind == Assign and tokens[i + 2].kind == Identifier and
+           i + 3 < tokens.len and tokens[i + 3].kind == LParen:
+            className = tokens[i + 2].value
+    if className.len > 0 and path.len == 0:
+        return classMembers(tokens, className)
+
+    # Resolve literal dictionaries, including arbitrarily nested dictionaries:
+    # profile = {user: {name: "..."}}; profile.user. -> name
+    for i in 0 ..< tokens.len - 2:
+        if tokens[i].kind != Identifier or tokens[i].value != root or
+           tokens[i + 1].kind != Assign or tokens[i + 2].kind != LBrace: continue
+        var opening = i + 2
+        var valid = true
+        for segment in path:
+            var next = -1
+            let finish = matching(tokens, opening)
+            if finish < 0: break
+            var j = opening + 1
+            while j + 1 < finish:
+                var key = tokens[j].value
+                if tokens[j].kind == String and key.len >= 2: key = key[1 .. ^2]
+                if tokens[j].kind in {Identifier, String} and key == segment and
+                   tokens[j + 1].kind == Colon:
+                    var valueIndex = j + 2
+                    if valueIndex < finish and tokens[valueIndex].kind == LBrace:
+                        next = valueIndex
+                    break
+                if tokens[j].kind in {LBrace, LBracket, LParen}:
+                    let e = matching(tokens, j)
+                    if e > j: j = e
+                inc j
+            if next < 0: valid = false; break
+            opening = next
+        if valid: return dictKeys(tokens, opening)
+
+proc dottedContext(source: string, tokens: seq[Token], position: JsonNode):
+        tuple[active: bool, root: string, path: seq[string]] =
+    let cursor = positionOffset(source, position)
+    var before = -1
+    for i, token in tokens:
+        if tokenStartOffset(source, token) >= cursor: break
+        before = i
+    if before >= 0 and tokens[before].kind == Identifier and before > 0 and
+       tokens[before - 1].kind == Dot:
+        dec before
+    if before < 0 or tokens[before].kind != Dot: return
+    result.active = true
+    var i = before - 1
+    if i < 0: return
+    if tokens[i].kind != Identifier: return
+    result.path = @[tokens[i].value]
+    dec i
+    while i >= 1 and tokens[i].kind == Dot and tokens[i - 1].kind == Identifier:
+        if i >= 2 and tokens[i - 2].kind == Dot:
+            result.path.insert(tokens[i - 1].value, 0)
+            i -= 2
+        else:
+            result.root = tokens[i - 1].value
+            return
+    result.active = false
+
+proc inImportStatement(source: string, position: JsonNode): bool =
+    let bounds = lineBounds(source, asInt(position, "line"))
+    let prefix = source[bounds.first ..< min(positionOffset(source, position), bounds.last)].strip
+    prefix.startsWith("import ") or prefix == "import" or
+        prefix.startsWith("from ") or prefix == "from"
+
+proc addModuleCompletions(items: var JsonNode, source, uri: string) =
+    let docDir = if uri.startsWith("file://"): parentDir(uri[7 .. ^1]) else: getCurrentDir()
+    let roots = @[docDir, getCurrentDir(), getCurrentDir() / "lib",
+                  getCurrentDir() / "src" / "modules",
+                  getHomeDir() / ".thm" / "lib", getAppDir() / "lib"]
+    for root in roots:
+        if not dirExists(root): continue
+        for kind, path in walkDir(root):
+            let filename = extractFilename(path)
+            if kind == pcDir and filename notin [".git", "nimcache", "node_modules"]:
+                if filename notin ["src", "tests", "build", "docs", "examples", "vscode-thm"]:
+                    items.add(%*{"label": filename, "kind": 9, "detail": "Thm package"})
+            elif kind == pcFile and path.endsWith(".thm"):
+                items.add(%*{"label": filename[0 ..< filename.len - 4], "kind": 9,
+                             "detail": "Thm module"})
+
+proc activeCall(tokens: seq[Token], source: string, position: JsonNode): int =
+    let cursor = positionOffset(source, position)
+    var stack: seq[int] = @[]
+    for i, token in tokens:
+        if tokenStartOffset(source, token) >= cursor: break
+        case token.kind
+        of LParen: stack.add(i)
+        of RParen:
+            if stack.len > 0: stack.setLen(stack.len - 1)
+        else: discard
+    if stack.len == 0: return -1
+    let opening = stack[^1]
+    if opening > 0 and tokens[opening - 1].kind == Identifier and
+       (opening < 2 or tokens[opening - 2].kind != Function): opening - 1
+    else: -1
+
+proc namedArgumentItems(source: string, tokens: seq[Token], position: JsonNode): JsonNode =
+    result = newJArray()
+    let callee = activeCall(tokens, source, position)
+    if callee < 0: return
+    let functionName = tokens[callee].value
+    var existing = initTable[string, bool]()
+    let cursor = positionOffset(source, position)
+    var open = callee + 1
+    while open < tokens.len and tokens[open].kind != LParen: inc open
+    var depth = 0
+    for i in open + 1 ..< tokens.len:
+        if tokenStartOffset(source, tokens[i]) >= cursor: break
+        case tokens[i].kind
+        of LParen, LBracket, LBrace: inc depth
+        of RParen, RBracket, RBrace:
+            if depth > 0: dec depth
+        of Comma:
+            if depth == 0: discard
+        of Assign:
+            if depth == 0 and i > open + 1 and tokens[i - 1].kind == Identifier:
+                existing[tokens[i - 1].value] = true
+        else: discard
+    block search:
+        for uri, document in documents:
+            let decl = tokenizeForFeatures(document.text, uri)
+            for i in 1 ..< decl.len:
+                if decl[i].kind != Identifier or decl[i].value != functionName or
+                   decl[i - 1].kind != Function: continue
+                var paren = i + 1
+                while paren < decl.len and decl[paren].kind != LParen: inc paren
+                let finish = matching(decl, paren)
+                if finish < 0: continue
+                var segment = paren + 1
+                var nesting = 0
+                for j in paren + 1 .. finish:
+                    let atEnd = j == finish
+                    if not atEnd:
+                        case decl[j].kind
+                        of LParen, LBracket, LBrace: inc nesting
+                        of RParen, RBracket, RBrace:
+                            if nesting > 0: dec nesting
+                        else: discard
+                    if atEnd or (decl[j].kind == Comma and nesting == 0):
+                        if segment < j and decl[segment].kind == Identifier and
+                           decl[segment].value != "self" and
+                           not existing.hasKey(decl[segment].value):
+                            result.add(%*{"label": decl[segment].value & "=", "kind": 5,
+                                         "detail": "Named argument"})
+                        segment = j + 1
+                break search
+
+proc completionItems(source: string, tokens: seq[Token], uri: string,
                     position: JsonNode): JsonNode =
     result = newJArray()
+    let dotted = dottedContext(source, tokens, position)
+    if dotted.active:
+        for member in membersFor(tokens, dotted.root, dotted.path):
+            result.add(%*{"label": member, "kind": 10, "detail": "Member"})
+        return
+    for item in namedArgumentItems(source, tokens, position): result.add(item)
+    if inImportStatement(source, position): addModuleCompletions(result, source, uri)
     for word in keywordWords:
         result.add(%*{"label": word, "kind": 14})
     for word in builtinWords:
@@ -450,16 +814,38 @@ proc handleRequest(message: JsonNode) =
     let params = if message.hasKey("params"): message["params"] else: newJObject()
     case methodName
     of "initialize":
+        if params.hasKey("rootUri") and params["rootUri"].kind == JString:
+            let root = uriPath(params["rootUri"].getStr)
+            if root.len > 0: initialRoots.add(root)
+        elif params.hasKey("rootPath") and params["rootPath"].kind == JString:
+            let root = params["rootPath"].getStr
+            if root.len > 0: initialRoots.add(root)
+        if params.hasKey("workspaceFolders") and params["workspaceFolders"].kind == JArray:
+            for folder in params["workspaceFolders"]:
+                if folder.kind == JObject and folder.hasKey("uri") and
+                   folder["uri"].kind == JString:
+                    let root = uriPath(folder["uri"].getStr)
+                    if root.len > 0: initialRoots.add(root)
+        if params.hasKey("initializationOptions") and
+           params["initializationOptions"].kind == JObject:
+            let options = params["initializationOptions"]
+            if options.hasKey("searchPaths") and options["searchPaths"].kind == JArray:
+                for entry in options["searchPaths"]:
+                    if entry.kind == JString: initialRoots.add(entry.getStr)
+            if options.hasKey("root") and options["root"].kind == JString:
+                initialRoots.add(options["root"].getStr)
+        ensureAnalyzer()
         respond(id, %*{"capabilities": {
             "textDocumentSync": 1,
             "completionProvider": {"resolveProvider": false,
-                                   "triggerCharacters": ["."]},
+                                   "triggerCharacters": [".", "/"]},
             "signatureHelpProvider": {"triggerCharacters": ["(", ","]},
             "hoverProvider": true,
             "definitionProvider": true,
+            "typeDefinitionProvider": true,
             "documentSymbolProvider": true,
             "referencesProvider": true
-        }, "serverInfo": {"name": "thmlsp", "version": "0.1.0"}})
+        }, "serverInfo": {"name": "thmlsp", "version": "0.2.0"}})
     of "initialized", "$/setTrace", "$/cancelRequest":
         discard
     of "shutdown":
@@ -471,6 +857,7 @@ proc handleRequest(message: JsonNode) =
         let uri = asString(document, "uri")
         documents[uri] = Document(text: asString(document, "text"),
                                   version: asInt(document, "version"))
+        syncDocument(uri)
         publishDiagnostics(uri)
     of "textDocument/didChange":
         let document = params["textDocument"]
@@ -488,10 +875,13 @@ proc handleRequest(message: JsonNode) =
                 return
             documents[uri] = Document(text: asString(params["contentChanges"][^1], "text"),
                                       version: newVersion)
+            syncDocument(uri)
             publishDiagnostics(uri)
     of "textDocument/didClose":
         let uri = asString(params["textDocument"], "uri")
         documents.del(uri)
+        ensureAnalyzer()
+        analysis.closeDocument(uri)
         send(%*{"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
             "params": {"uri": uri, "diagnostics": newJArray()}})
     of "textDocument/completion":
@@ -500,9 +890,8 @@ proc handleRequest(message: JsonNode) =
             respond(id, %*{"isIncomplete": false, "items": newJArray()})
         else:
             let source = documents[uri].text
-            let tokens = tokenizeForFeatures(source, uri)
-            respond(id, %*{"isIncomplete": false,
-                           "items": completionItems(source, tokens, params["position"])})
+            syncDocument(uri)
+            respond(id, completionResponse(source, uri, params["position"]))
     of "textDocument/hover", "textDocument/definition", "textDocument/references",
        "textDocument/signatureHelp",
        "textDocument/documentSymbol":
@@ -513,46 +902,43 @@ proc handleRequest(message: JsonNode) =
                         else: newJNull())
         else:
             let source = documents[uri].text
-            let tokens = tokenizeForFeatures(source, uri)
+            syncDocument(uri)
             case methodName
             of "textDocument/signatureHelp":
-                respond(id, signatureHelp(source, tokens, params["position"]))
+                respond(id, signatureResponse(uri, params["position"]))
             of "textDocument/hover":
-                let selected = wordAt(tokens, source, params["position"])
-                let contents = hoverContents(selected.value, tokens)
-                if contents.len == 0:
-                    respond(id, newJNull())
-                else:
-                    respond(id, %*{"contents": {"kind": "markdown", "value": contents},
-                                    "range": tokenRange(source, selected)})
-            of "textDocument/definition":
-                let selected = wordAt(tokens, source, params["position"])
-                respond(id, definitionLocation(selected.value))
+                respond(id, hoverResponse(source, uri, params["position"]))
+            of "textDocument/definition", "textDocument/typeDefinition":
+                respond(id, definitionResponse(uri, params["position"]))
             of "textDocument/references":
-                let selected = wordAt(tokens, source, params["position"])
-                var locations = newJArray()
-                if selected.kind != Eof:
-                    let context = if params.hasKey("context"): params["context"]
-                                   else: newJObject()
-                    let includeDeclaration = context.kind == JObject and
-                        context.hasKey("includeDeclaration") and
-                        context["includeDeclaration"].kind == JBool and
-                        context["includeDeclaration"].getBool
-                    for documentUri, document in documents:
-                        let documentTokens = tokenizeForFeatures(document.text, documentUri)
-                        for index, token in documentTokens:
-                            if token.kind == Identifier and token.value == selected.value and
-                               (includeDeclaration or not isDeclaration(documentTokens, index).yes):
-                                locations.add(%*{"uri": documentUri,
-                                    "range": tokenRange(document.text, token)})
-                respond(id, locations)
+                respond(id, referencesResponse(uri, params["position"], params))
             else:
-                respond(id, documentSymbols(source, tokens))
+                respond(id, symbolsResponse(uri))
     else:
         if hasId:
             respondError(id, -32601, "Method not found: " & methodName)
 
+proc parseCommandLine() =
+    ## Supports `-I <dir>`, `--search-path <dir>` and `--root <dir>` so the
+    ## module search path matches what `thm` would use.
+    var index = 0
+    let args = commandLineParams()
+    while index < args.len:
+        let argument = args[index]
+        if argument in ["-I", "--search-path", "--root"] and index + 1 < args.len:
+            initialRoots.add(args[index + 1])
+            index += 2
+            continue
+        if argument.startsWith("-I") and argument.len > 2:
+            initialRoots.add(argument[2 .. ^1])
+        elif argument.startsWith("--search-path="):
+            initialRoots.add(argument[14 .. ^1])
+        elif argument.startsWith("--root="):
+            initialRoots.add(argument[7 .. ^1])
+        inc index
+
 when isMainModule:
+    parseCommandLine()
     while true:
         var message: JsonNode
         try:
@@ -569,5 +955,6 @@ when isMainModule:
             # take down the language server process. Keep serving subsequent
             # requests and leave the failure visible in the server log.
             stderr.writeLine("thmlsp: recovered from internal defect: " & error.msg)
+            stderr.writeLine(error.getStackTrace())
             if message.kind == JObject and message.hasKey("id"):
                 respondError(message["id"], -32603, "Internal error")

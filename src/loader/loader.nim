@@ -22,8 +22,23 @@ type
         ## directory of the script being run; used as the first search root
         baseDirectory*: string
 
+proc defaultModuleSearchPaths*(): seq[string] =
+    ## Shared libraries available to every Thm program, followed by libraries
+    ## shipped next to the executable. The importing file's directory is
+    ## checked separately and takes precedence over these paths.
+    let homeLibrary = getHomeDir() / ".thm" / "lib"
+    let executableLibrary = getAppDir() / "lib"
+    for path in [homeLibrary, executableLibrary]:
+        let absolute = absolutePath(path)
+        if absolute notin result:
+            result.add(absolute)
+
 proc newModuleLoader*(searchPaths: openArray[string] = []): ModuleLoader =
     var paths: seq[string] = @[]
+    for path in defaultModuleSearchPaths():
+        let absolute = absolutePath(path)
+        if absolute notin paths:
+            paths.add(absolute)
     for path in searchPaths:
         let absolute = if path.len > 0: absolutePath(path) else: getCurrentDir()
         if absolute notin paths:

@@ -93,6 +93,9 @@ def main():
         labels = {item["label"] for item in completions["items"]}
         assert {"নির্বাচন", "সুইচ", "ক্ষেত্র", "কেস", "ডিফল্ট",
                 "পূর্বনির্ধারিত"} <= labels
+        assert "func" in labels
+        assert "lambda" not in labels
+        assert "ল্যাম্বডা" not in labels
 
         mixed_uri = "file:///mixed-digits.thm"
         send(process, {"jsonrpc": "2.0", "method": "textDocument/didOpen",

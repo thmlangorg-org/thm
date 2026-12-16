@@ -94,17 +94,6 @@ proc checkExpression(context: Context, expr: Expr) =
         checkExpression(context, ternary.condition)
         checkExpression(context, ternary.thenExpr)
         checkExpression(context, ternary.elseExpr)
-    of "LambdaExpr":
-        let lambda = LambdaExpr(expr)
-        var nested = context
-        inc nested.functionDepth
-        nested.loopDepth = 0
-        nested.switchDepth = 0
-        nested.asyncDepth = 0
-        for parameter in lambda.parameters:
-            if parameter.defaultValue != nil:
-                checkExpression(nested, Expr(parameter.defaultValue))
-        checkExpression(nested, lambda.body)
     of "AssignmentExpr":
         let assignment = AssignmentExpr(expr)
         checkExpression(context, assignment.value)

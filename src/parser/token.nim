@@ -91,7 +91,6 @@ type
         For,
         Async,
         Await,
-        Lambda,
         Super,
         Typedef,
         Static,

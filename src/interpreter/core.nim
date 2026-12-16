@@ -888,6 +888,29 @@ proc evalBinary(self: Interpreter, operatorKind: TokenKind, leftValue,
                             "' and '" & typeName(rightValue) & "'", location)
 
 # ---- equality and comparisons -----------------------------------------------
+proc splitTypeUnion(annotation: string): seq[string] =
+    ## Splits a type annotation into union alternatives, ignoring `|` that is
+    ## nested inside brackets or (possibly multi-item) parentheses.
+    ## `list[int | str]` is one alternative; `dict[str, int] | none` is two.
+    let text = annotation.strip()
+    result = @[]
+    if text.len == 0:
+        return
+    var depth = 0
+    var start = 0
+    var index = 0
+    while index < text.len:
+        case text[index]
+        of '[', '(': inc depth
+        of ']', ')': dec depth
+        of '|':
+            if depth == 0:
+                result.add(text[start ..< index].strip())
+                start = index + 1
+        else: discard
+        inc index
+    result.add(text[start .. ^1].strip())
+
 proc genericTypeParts(annotation: string): tuple[name: string, arguments: seq[string]] =
     let text = annotation.strip()
     let opening = text.find('[')
@@ -914,6 +937,13 @@ proc typeMatches(self: Interpreter, value: Value, expected: string,
                  aliasesSeen: seq[string]): bool =
     ## Runtime support for annotations and `isinstance`-like checks.
     discard classValue
+    let alternatives = splitTypeUnion(expected)
+    if alternatives.len > 1:
+        for alternative in alternatives:
+            if self.typeMatches(value, alternative, noneValue(), typeVariables,
+                                aliasesSeen):
+                return true
+        return false
     let parsed = genericTypeParts(expected)
     let name = parsed.name
     if name in typeVariables:
@@ -922,7 +952,7 @@ proc typeMatches(self: Interpreter, value: Value, expected: string,
     if alias.found and alias.value.kind == vkString:
         if name in aliasesSeen:
             return false
-        for alternative in alias.value.stringValue.split("|"):
+        for alternative in splitTypeUnion(alias.value.stringValue):
             if self.typeMatches(value, alternative.strip(), noneValue(),
                                 typeVariables, aliasesSeen & @[name]):
                 return true
@@ -996,7 +1026,7 @@ proc typeMismatchDetail(self: Interpreter, value: Value, expected: string,
     let alias = self.lookup("__type__" & parsed.name)
     if alias.found and alias.value.kind == vkString and
        parsed.name notin aliasesSeen:
-        for alternative in alias.value.stringValue.split("|"):
+        for alternative in splitTypeUnion(alias.value.stringValue):
             let detail = self.typeMismatchDetail(value, alternative.strip(),
                 typeVariables, aliasesSeen & @[parsed.name])
             if detail.len > 0: return detail
@@ -1035,7 +1065,7 @@ proc checkAnnotation(self: Interpreter, parameterName, expected: string,
                      typeVariables: seq[string] = @[]) =
     if expected.len == 0:
         return
-    let alternatives = expected.split("|")
+    let alternatives = splitTypeUnion(expected)
     for alternative in alternatives:
         if self.lookup(alternative.strip()).found:
             let klass = self.lookup(alternative.strip()).value
@@ -1539,6 +1569,16 @@ method visitDictExpr*(self: Interpreter, expr: DictExpr): Value =
     var entries = initOrderedTable[string, Value]()
     var originals = initTable[string, Value]()
     for index, keyExpr in expr.keys:
+        if keyExpr == nil:
+            let unpacked = expr.values[index].accept(self)
+            if unpacked.kind != vkDict:
+                self.normalizeError("TypeError", "dictionary unpacking requires a dict",
+                                    self.currentLocation(expr.values[index]))
+            for encoded, value in unpacked.dictValue:
+                entries[encoded] = value
+                if encoded in unpacked.dictData.originals:
+                    originals[encoded] = unpacked.dictData.originals[encoded]
+            continue
         let key = keyExpr.accept(self)
         if not isHashable(key):
             self.normalizeError("TypeError", "unhashable type: '" & typeName(key) & "'",
@@ -2014,6 +2054,43 @@ proc assignTarget*(self: Interpreter, target: Expr, value: Value,
         else:
             self.normalizeError("TypeError", "'" & typeName(objectValue) &
                                 "' object does not support item assignment", location)
+    of "SliceExpr":
+        let sliceExpr = SliceExpr(target)
+        var objectValue = sliceExpr.objectExpr.accept(self)
+        if objectValue.kind != vkList:
+            self.normalizeError("TypeError", "'" & typeName(objectValue) &
+                                "' object does not support slice assignment", location)
+        let replacement = self.iterableItems(value, location)
+        let length = objectValue.listValue.len
+        let bounds = self.sliceBounds(length, sliceExpr.start, sliceExpr.stop,
+                                      sliceExpr.step, location)
+        let normalizedStart = if bounds.start < 0: bounds.start + length else: bounds.start
+        let normalizedStop = if bounds.stop < 0: bounds.stop + length else: bounds.stop
+        if bounds.step == 1:
+            let fromIndex = clamp(normalizedStart, 0, length)
+            let toIndex = clamp(normalizedStop, 0, length)
+            if toIndex > fromIndex:
+                for _ in fromIndex ..< toIndex:
+                    objectValue.listValue.delete(fromIndex)
+            for offset, item in replacement:
+                objectValue.listValue.insert(item, fromIndex + offset)
+        else:
+            var indices: seq[int] = @[]
+            var index = bounds.start
+            if bounds.step > 0:
+                while index < min(bounds.stop, length):
+                    indices.add(index)
+                    index += bounds.step
+            else:
+                while index > bounds.stop and index >= 0 and index < length:
+                    indices.add(index)
+                    index += bounds.step
+            if replacement.len != indices.len:
+                self.normalizeError("ValueError",
+                    "attempt to assign sequence of size " & $replacement.len &
+                    " to extended slice of size " & $indices.len, location)
+            for offset, item in replacement:
+                objectValue.listValue[indices[offset]] = item
     of "AttributeExpr":
         let attributeExpr = AttributeExpr(target)
         let objectValue = attributeExpr.objectExpr.accept(self)
@@ -2064,7 +2141,10 @@ proc assignTarget*(self: Interpreter, target: Expr, value: Value,
             self.assignTarget(element, items[index], location)
         if pattern.rest != nil:
             let restValue = listValue(middle)
-            if pattern.rest of TargetExpr:
+            if pattern.rest of RestTargetExpr:
+                self.assignTarget(RestTargetExpr(pattern.rest).target, restValue,
+                                  location)
+            elif pattern.rest of TargetExpr:
                 self.assignTarget(pattern.rest, restValue, location)
             else:
                 self.setVariable(IdentifierExpr(pattern.rest).name, restValue)
@@ -2075,8 +2155,12 @@ method visitTargetExpr*(self: Interpreter, expr: TargetExpr): Value =
     self.normalizeError("SyntaxError", "assignment target is not an expression",
                         self.currentLocation(expr))
 
+method visitRestTargetExpr*(self: Interpreter, expr: RestTargetExpr): Value =
+    self.normalizeError("SyntaxError", "starred target is not an expression",
+                        self.currentLocation(expr))
+
 proc annotationMatches(self: Interpreter, value: Value, annotation: string): bool =
-    for alternative in annotation.split("|"):
+    for alternative in splitTypeUnion(annotation):
         let name = alternative.strip()
         let found = self.lookup(name)
         if found.found and found.value.kind == vkClass:
@@ -2247,7 +2331,18 @@ proc performCall(self: Interpreter, expr: CallExpr, receiver: Value,
                 self.normalizeError("TypeError", attribute.attribute &
                                     "() does not accept keyword arguments", location)
             return self.callGeneratorMethod(receiver, attribute.attribute, arguments, location)
-        if receiver.kind in {vkList, vkDict, vkString, vkTuple, vkSet}:
+        if receiver.kind in {vkList, vkString, vkTuple, vkSet}:
+            if keywords.len > 0:
+                self.normalizeError("TypeError", attribute.attribute &
+                                    "() does not accept keyword arguments", location)
+            var receiverCopy = receiver
+            try:
+                return callMethod(receiverCopy, attribute.attribute, arguments)
+            except ValueError as error:
+                self.rethrow(error, self.currentLocation(attribute))
+        if receiver.kind == vkDict and attribute.attribute in
+                ["keys", "values", "items", "get", "setdefault", "update",
+                 "pop", "clear", "copy"]:
             if keywords.len > 0:
                 self.normalizeError("TypeError", attribute.attribute &
                                     "() does not accept keyword arguments", location)
@@ -2297,12 +2392,6 @@ method visitCallExpr*(self: Interpreter, expr: CallExpr): Value =
         return self.performCall(expr, receiver, true, arguments, keywords, location)
     self.expandCallArguments(callArguments, arguments, keywords, location)
     self.performCall(expr, noneValue(), false, arguments, keywords, location)
-method visitLambdaExpr*(self: Interpreter, expr: LambdaExpr): Value =
-    let functionExpr = FunctionExpr(name: "<lambda>", parameters: expr.parameters,
-                                    body: @[Expr(ReturnExpr(value: expr.body))])
-    functionExpr.sourceLoc = expr.sourceLoc
-    self.makeFunction(functionExpr)
-
 method visitAwaitExpr*(self: Interpreter, expr: AwaitExpr): Value =
     ## Async/await is parsed and rejected by the semantic pass before
     ## execution; if a value nevertheless reaches an await it passes through.
@@ -2415,7 +2504,7 @@ proc containsYieldExpr(expr: Expr): bool =
         return false
     case nodeKind(expr)
     of "YieldExpr": return true
-    of "FunctionExpr", "LambdaExpr", "ClassExpr":
+    of "FunctionExpr", "ClassExpr":
         ## a nested function/class is a separate scope; its yields are its own
         return false
     of "BinaryExpr":

@@ -1,6 +1,14 @@
+ls = [1,2,3,4,5,6]
+print(*ls,sep=",")
 
-import sys
+myList = [i for i in range(10)]
+a = none
 
+print(isinstance("sobuj",str))
 
-
-write(sys.argv)
+myDict = {
+    user:{
+        name:"sobuj",
+        age:20
+    }
+}

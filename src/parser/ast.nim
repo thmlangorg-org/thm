@@ -80,6 +80,11 @@ type
         rest*: Expr
         kind*: TokenKind ## LBracket for list patterns, else tuple
 
+    RestTargetExpr* = ref object of Expr
+        ## The starred target of an unpacking pattern: `*rest`, `*obj.attr`,
+        ## `*items[0]`.  At most one per unpacking level.
+        target*: Expr
+
     CallArgKind* = enum
         argPositional, argKeyword, argStar, argStarStar
 
@@ -218,10 +223,6 @@ type
         ## `import a, b`
         extraModules*: seq[tuple[moduleName: string, alias: string]]
 
-    LambdaExpr* = ref object of Expr
-        parameters*: seq[Parameter]
-        body*: Expr
-
     AwaitExpr* = ref object of Expr
         value*: Expr
 
@@ -275,6 +276,7 @@ proc nodeKind*(expr: Expr): string =
     elif expr of CompareExpr: return "CompareExpr"
     elif expr of AssignmentExpr: return "AssignmentExpr"
     elif expr of TargetExpr: return "TargetExpr"
+    elif expr of RestTargetExpr: return "RestTargetExpr"
     elif expr of CallExpr: return "CallExpr"
     elif expr of ListExpr: return "ListExpr"
     elif expr of DictExpr: return "DictExpr"
@@ -300,7 +302,6 @@ proc nodeKind*(expr: Expr): string =
     elif expr of GlobalExpr: return "GlobalExpr"
     elif expr of NonlocalExpr: return "NonlocalExpr"
     elif expr of ImportExpr: return "ImportExpr"
-    elif expr of LambdaExpr: return "LambdaExpr"
     elif expr of AwaitExpr: return "AwaitExpr"
     elif expr of YieldExpr: return "YieldExpr"
     elif expr of ComprehensionExpr: return "ComprehensionExpr"
@@ -333,6 +334,8 @@ method visitAssignmentExpr*(self: Visitor, expr: AssignmentExpr): Value {.base.}
     raise newException(ValueError, "Visitor does not implement assignment expressions")
 method visitTargetExpr*(self: Visitor, expr: TargetExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement assignment targets")
+method visitRestTargetExpr*(self: Visitor, expr: RestTargetExpr): Value {.base.} =
+    raise newException(ValueError, "Visitor does not implement starred assignment targets")
 method visitCallExpr*(self: Visitor, expr: CallExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement call expressions")
 method visitListExpr*(self: Visitor, expr: ListExpr): Value {.base.} =
@@ -383,8 +386,6 @@ method visitNonlocalExpr*(self: Visitor, expr: NonlocalExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement nonlocal declarations")
 method visitImportExpr*(self: Visitor, expr: ImportExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement import expressions")
-method visitLambdaExpr*(self: Visitor, expr: LambdaExpr): Value {.base.} =
-    raise newException(ValueError, "Visitor does not implement lambda expressions")
 method visitAwaitExpr*(self: Visitor, expr: AwaitExpr): Value {.base.} =
     raise newException(ValueError, "Visitor does not implement await expressions")
 method visitYieldExpr*(self: Visitor, expr: YieldExpr): Value {.base.} =
@@ -423,6 +424,8 @@ method accept*(self: AssignmentExpr, visitor: Visitor): Value =
     visitor.visitAssignmentExpr(self)
 method accept*(self: TargetExpr, visitor: Visitor): Value =
     visitor.visitTargetExpr(self)
+method accept*(self: RestTargetExpr, visitor: Visitor): Value =
+    visitor.visitRestTargetExpr(self)
 method accept*(self: CallExpr, visitor: Visitor): Value =
     visitor.visitCallExpr(self)
 method accept*(self: ListExpr, visitor: Visitor): Value = visitor.visitListExpr(self)
@@ -455,7 +458,6 @@ method accept*(self: GlobalExpr, visitor: Visitor): Value =
 method accept*(self: NonlocalExpr, visitor: Visitor): Value =
     visitor.visitNonlocalExpr(self)
 method accept*(self: ImportExpr, visitor: Visitor): Value = visitor.visitImportExpr(self)
-method accept*(self: LambdaExpr, visitor: Visitor): Value = visitor.visitLambdaExpr(self)
 method accept*(self: AwaitExpr, visitor: Visitor): Value = visitor.visitAwaitExpr(self)
 method accept*(self: YieldExpr, visitor: Visitor): Value = visitor.visitYieldExpr(self)
 method accept*(self: ComprehensionExpr, visitor: Visitor): Value =

@@ -40,6 +40,15 @@ thm -I /path/to/modules program.thm
 thm -I /path/to/modules program.thm hello 123
 ```
 
+Modules are searched in the importing file's directory, then in the shared
+library directories `~/.thm/lib` and `lib/` next to the `thm` executable.
+Additional directories given with `-I` are added after those defaults; repeat
+`-I` to add more than one:
+
+```sh
+thm -I /path/to/extra/modules -I ./vendor program.thm
+```
+
 Interpreter options come before the source file. Arguments after the source
 file are passed to the program; `--` stops option parsing when the source path
 or an argument begins with `-`. In a program, `sys.argv[0]` is the source path
