@@ -1,14 +1,10 @@
-ls = [1,2,3,4,5,6]
-print(*ls,sep=",")
 
-myList = [i for i in range(10)]
-a = none
 
-print(isinstance("sobuj",str))
+from test_lib import change,py
 
-myDict = {
-    user:{
-        name:"sobuj",
-        age:20
-    }
-}
+
+
+typedef myList = list[int]
+
+
+ls:myList = [20,30]

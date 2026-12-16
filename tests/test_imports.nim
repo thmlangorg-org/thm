@@ -22,6 +22,17 @@ mod.value + renamed + other
 """)
         check runFile(main)[^1].intValue == 51
 
+    test "from imports accept parenthesized and plain name lists":
+        let root = freshRoot("import_name_lists")
+        writeFile(root / "source.thm", "first = 20\nsecond = 22\n")
+        let main = root / "main.thm"
+        writeFile(main, """
+from source import first, second
+from source import (first as left, second as right)
+left + right
+""")
+        check runFile(main)[^1].intValue == 42
+
     test "package initializer can import a sibling relatively":
         let root = freshRoot("relative")
         createDir(root / "pkg")

@@ -445,24 +445,9 @@ proc parseRaiseExpression(self: var Parser): Expr =
 proc parseImportNames(self: var Parser): tuple[names, aliases: seq[string]] =
     var names: seq[string] = @[]
     var aliases: seq[string] = @[]
-    if self.match(TokenKind.LParen):
-        while self.tok.kind != TokenKind.RParen and self.tok.kind != TokenKind.Eof:
-            var name = "*"
-            if self.tok.kind == TokenKind.Mul:
-                self.advance()
-            else:
-                name = self.parseName("Expected imported name")
-                while self.match(TokenKind.Dot):
-                    name &= "." & self.parseName("Expected module name")
-            var alias = ""
-            if self.match(TokenKind.As):
-                alias = self.parseName("Expected import alias")
-            names.add(name)
-            aliases.add(alias)
-            if not self.match(TokenKind.Comma):
-                break
-        self.expect(TokenKind.RParen, "Expected ')' after imported names")
-    else:
+    let parenthesized = self.match(TokenKind.LParen)
+    while self.tok.kind != TokenKind.Eof and
+          (not parenthesized or self.tok.kind != TokenKind.RParen):
         var name = "*"
         if self.tok.kind == TokenKind.Mul:
             self.advance()
@@ -475,6 +460,15 @@ proc parseImportNames(self: var Parser): tuple[names, aliases: seq[string]] =
             alias = self.parseName("Expected import alias")
         names.add(name)
         aliases.add(alias)
+        if not self.match(TokenKind.Comma):
+            break
+        # A trailing comma is useful in parenthesized import lists.
+        if parenthesized and self.tok.kind == TokenKind.RParen:
+            break
+        if not parenthesized and self.tok.kind == TokenKind.Newline:
+            self.raiseErrorWithCurrentToken("Expected imported name after ','")
+    if parenthesized:
+        self.expect(TokenKind.RParen, "Expected ')' after imported names")
     (names, aliases)
 
 proc parseImportExpression(self: var Parser): Expr =
