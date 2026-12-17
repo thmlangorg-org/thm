@@ -1,5 +1,7 @@
 # Package
 
+import std/os
+
 version       = "0.1.0"
 author        = "sbk-developers"
 description   = "Thm programming language interpreter and language server"
@@ -10,6 +12,7 @@ bin           = @["thm", "thmlsp"]
 
 
 task test, "Run all test suites":
+  exec "nim c -r --nimcache:nimcache/test_analyzer --out:tests/test_analyzer tests/test_analyzer.nim"
   exec "nim c -r --nimcache:nimcache/test_ast --out:tests/test_ast tests/test_ast.nim"
   exec "nim c -r --nimcache:nimcache/test_lexer --out:tests/test_lexer tests/test_lexer.nim"
   exec "nim c -r --nimcache:nimcache/test_parser --out:tests/test_parser tests/test_parser.nim"
@@ -21,10 +24,28 @@ task test, "Run all test suites":
   exec "nim c -r --nimcache:nimcache/test_classes --out:tests/test_classes tests/test_classes.nim"
   exec "nim c -r --nimcache:nimcache/test_imports --out:tests/test_imports tests/test_imports.nim"
   exec "nim c -r -d:nimCallDepthLimit=10000 --nimcache:nimcache/test_fixes --out:tests/test_fixes tests/test_fixes.nim"
+  exec "nim c -r --nimcache:nimcache/test_native_abi --out:tests/test_native_abi tests/test_native_abi.nim"
+  exec "nim c --nimcache:nimcache/thm_cli --out:src/thm src/thm.nim"
+  exec "nim c --nimcache:nimcache/thm_lsp --out:src/thmlsp src/thmlsp.nim"
+  when defined(windows):
+    let thmExecutable = "./src/thm.exe"
+    let lspExecutable = "./src/thmlsp.exe"
+    let pythonCommand = "python"
+  else:
+    let thmExecutable = "./src/thm"
+    let lspExecutable = "./src/thmlsp"
+    let pythonCommand = "python3"
+  exec "bash tests/cli_smoke.sh " & thmExecutable
+  exec pythonCommand & " tests/lsp_protocol.py " & lspExecutable
+  exec pythonCommand & " tests/lsp_features.py " & lspExecutable
+  exec "node tests/extension_lifecycle.test.js"
+  exec "node scripts/check-version.js"
 
-task build, "Build the THM executable":
-  exec "nim c -d:release src/thm.nim"
-  exec "nim c -d:release src/thmlsp.nim"
+task release, "Build release THM executables":
+  if not dirExists("build"):
+    exec "mkdir build"
+  exec "nim c -d:release --nimcache:nimcache/release_thm --out:build/thm src/thm.nim"
+  exec "nim c -d:release --nimcache:nimcache/release_thmlsp --out:build/thmlsp src/thmlsp.nim"
 
 
 # Dependencies

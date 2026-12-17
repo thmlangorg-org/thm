@@ -80,15 +80,19 @@ when isMainModule:
         discard interpreter.interpretSource(source, path)
         shutdownRuntime()
     except NoStackError as error:
+        shutdownRuntime()
         stderr.write(errorModule.formatNoneStackError(error))
         quit(1)
     except ThmError as error:
+        shutdownRuntime()
         stderr.write(formatError(error))
         quit(1)
     except Defect as defect:
         # never leak a Nim implementation traceback to Thm users
+        shutdownRuntime()
         stderr.writeLine("internal error: " & defect.msg)
         quit(70)
     except CatchableError as error :
+        shutdownRuntime()
         stderr.writeLine("internal error: " & error.msg)
         quit(70)

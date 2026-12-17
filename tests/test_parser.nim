@@ -47,6 +47,13 @@ suite "Parser":
         check ListExpr(assignment.value).elements.len == 2
         check ListExpr(ListExpr(assignment.value).elements[1]).elements.len == 2
 
+    test "parses list literals and comprehensions as statements":
+        var parser = newSourceParser("[1, 2]\n[x * 2 for x in [1, 2]]")
+        let statements = parser.parse().statements
+        check statements.len == 2
+        check statements[0] of ListExpr
+        check statements[1] of ComprehensionExpr
+
     test "parses functions, control flow, and collections":
         var lexer = newLexer(
             "func add(a:int, b:int):int do { return a + b }\n" &

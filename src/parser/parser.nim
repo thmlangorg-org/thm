@@ -58,7 +58,7 @@ proc parsePrimary(self: var Parser): Expr
 proc parseUnary(self: var Parser): Expr
 proc parseTarget(self: var Parser): Expr
 proc parseBracketTarget(self: var Parser): Expr
-proc parseStarredTarget(self: var Parser): Expr
+proc parseStarredTarget(self: var Parser, starToken: Token): Expr
 proc parseSubscriptSuffix(self: var Parser, target: Expr): Expr
 proc parseAnonymousFunctionExpression(self: var Parser): Expr
 proc parseSimpleStatement(self: var Parser): Expr
@@ -176,9 +176,6 @@ proc match(self: var Parser, kind: TokenKind): bool =
     else:
         false
 
-proc isName(self: Parser, token: Token): bool =
-    token.kind == TokenKind.Identifier
-
 proc parseName(self: var Parser, msg = "Expected a name"): string =
     if self.tok.kind != TokenKind.Identifier:
         self.raiseErrorWithCurrentToken(msg)
@@ -192,10 +189,6 @@ proc skipSeparators(self: var Parser) =
 proc atStatementEnd(self: Parser): bool =
     self.tok.kind in {TokenKind.Newline, TokenKind.Semicolon, TokenKind.RBrace,
                       TokenKind.Eof}
-
-proc atBlockEnd(self: Parser): bool =
-    self.tok.kind in {TokenKind.ElIf, TokenKind.Else, TokenKind.Except,
-                      TokenKind.Finally, TokenKind.Eof}
 
 proc synchronize(self: var Parser, inBlock: bool) =
     while self.tok.kind notin {TokenKind.Newline, TokenKind.Semicolon,
@@ -306,11 +299,13 @@ proc parseTarget(self: var Parser): Expr =
             var elements = @[first]
             var rest: Expr = nil
             while self.tok.kind != TokenKind.RParen and self.tok.kind != TokenKind.Eof:
-                if self.match(TokenKind.Star):
+                if self.tok.kind == TokenKind.Star:
+                    let starToken = self.tok
+                    self.advance()
                     if rest != nil:
                         self.raiseErrorWithCurrentToken(
                             "Only one starred target is allowed per unpacking level")
-                    rest = self.parseStarredTarget()
+                    rest = self.parseStarredTarget(starToken)
                 else:
                     elements.add(self.parseTarget())
                 if not self.match(TokenKind.Comma):
@@ -339,10 +334,9 @@ proc parseTarget(self: var Parser): Expr =
         self.raiseError("Invalid assignment target", startToken)
     target
 
-proc parseStarredTarget(self: var Parser): Expr =
+proc parseStarredTarget(self: var Parser, starToken: Token): Expr =
     ## After the `*` of a pattern: `*rest`, `*obj.attr`, `*items[0]`.
     ## A nested tuple/list is not allowed directly after `*`.
-    let starToken = self.tokens[max(0, self.pos - 2)]
     let inner = self.parseTarget()
     let rest = RestTargetExpr(target: inner)
     rest.sourceLoc = self.locationOf(starToken)
@@ -355,11 +349,13 @@ proc parseBracketTarget(self: var Parser): Expr =
     if self.tok.kind == TokenKind.RBracket:
         self.raiseErrorWithCurrentToken("Empty unpacking target")
     while true:
-        if self.match(TokenKind.Star):
+        if self.tok.kind == TokenKind.Star:
+            let starToken = self.tok
+            self.advance()
             if rest != nil:
                 self.raiseErrorWithCurrentToken(
                     "Only one starred target is allowed per unpacking level")
-            rest = self.parseStarredTarget()
+            rest = self.parseStarredTarget(starToken)
         else:
             elements.add(self.parseTarget())
         if not self.match(TokenKind.Comma):
@@ -1618,8 +1614,9 @@ proc parseTupleAssignment(self: var Parser, start: Token): Expr =
         if self.tok.kind == TokenKind.Star:
             if rest != nil:
                 self.raiseErrorWithCurrentToken("Only one starred target is allowed per unpacking level")
+            let starToken = self.tok
             self.advance()
-            rest = self.parseStarredTarget()
+            rest = self.parseStarredTarget(starToken)
         else:
             elements.add(self.parseTarget())
         if not self.match(TokenKind.Comma):
@@ -1693,6 +1690,26 @@ proc parseNameList(self: var Parser, keyword: string): seq[string] =
             break
     return result
 
+proc bracketAssignmentAhead(self: Parser): bool =
+    var index = self.pos - 1
+    if index < 0:
+        index = 0
+    var depth = 0
+    while index < self.tokens.len:
+        let kind = self.tokens[index].kind
+        if kind == TokenKind.LBracket:
+            inc depth
+        elif kind == TokenKind.RBracket:
+            dec depth
+            if depth == 0:
+                inc index
+                return index < self.tokens.len and
+                    self.tokens[index].kind.isAssignmentKind()
+        elif depth == 0:
+            break
+        inc index
+    false
+
 proc parseSimpleStatement(self: var Parser): Expr =
     skipSeparators(self)
     let start = self.tok
@@ -1749,17 +1766,20 @@ proc parseSimpleStatement(self: var Parser): Expr =
     of TokenKind.Function:
         result = self.parseFunctionExpression(start)
     of TokenKind.LBracket:
-        # `[a, b] = value`
-        self.advance()
-        if self.tok.kind == TokenKind.RBracket:
-            self.raiseErrorWithCurrentToken("Empty assignment target")
-        let pattern = self.parseBracketTarget()
-        let operatorToken = self.tok
-        if operatorToken.kind != TokenKind.Assign:
-            self.raiseErrorWithCurrentToken("Expected '=' after the assignment target")
-        self.advance()
-        result = AssignmentExpr(name: "", value: self.parseExpression(),
-                                operatorKind: operatorToken, target: pattern)
+        if bracketAssignmentAhead(self):
+            # `[a, b] = value`
+            self.advance()
+            if self.tok.kind == TokenKind.RBracket:
+                self.raiseErrorWithCurrentToken("Empty assignment target")
+            let pattern = self.parseBracketTarget()
+            let operatorToken = self.tok
+            if operatorToken.kind != TokenKind.Assign:
+                self.raiseErrorWithCurrentToken("Expected '=' after the assignment target")
+            self.advance()
+            result = AssignmentExpr(name: "", value: self.parseExpression(),
+                                    operatorKind: operatorToken, target: pattern)
+        else:
+            result = self.parseExpression()
     of TokenKind.Identifier:
         if start.value == "type" and self.peekKind() == TokenKind.Identifier and
                 self.peekKind(1) == TokenKind.Assign:

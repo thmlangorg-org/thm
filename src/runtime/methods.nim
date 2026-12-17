@@ -14,6 +14,7 @@
 import std/tables
 import std/algorithm
 import std/strutils
+from std/unicode import toLower, toUpper
 import ../parser/ast
 import values
 
@@ -40,7 +41,11 @@ proc copyValue*(value: Value): Value =
         var copy = initOrderedTable[string, Value]()
         for key, item in value.dictValue:
             copy[key] = item
+        var originals = initTable[string, Value]()
+        for key, original in value.dictData.originals:
+            originals[key] = original
         result = dictValue(copy)
+        result.dictData.originals = originals
         return result
     of vkSet: return setValue(value.setValue)
     else: return value
@@ -354,10 +359,10 @@ proc stringMethod*(receiver: var Value, name: string,
     case name
     of "lower":
         if arguments.len != 0: fail("TypeError", "lower() takes no arguments")
-        return stringValue(text.toLowerAscii)
+        return stringValue(text.toLower)
     of "upper":
         if arguments.len != 0: fail("TypeError", "upper() takes no arguments")
-        return stringValue(text.toUpperAscii)
+        return stringValue(text.toUpper)
     of "strip":
         if arguments.len > 1: fail("TypeError", "strip() takes at most one argument")
         if arguments.len == 0:
@@ -381,15 +386,13 @@ proc stringMethod*(receiver: var Value, name: string,
             fail("TypeError", "replace() takes two or three arguments")
         let oldValue = asString(arguments[0], "replace() old")
         let newValue = asString(arguments[1], "replace() new")
-        if arguments.len == 2:
-            return stringValue(text.replace(oldValue, newValue))
-        var replaced = text
-        replaced = replaced.replace(oldValue, newValue)
         if oldValue.len == 0:
             fail("ValueError", "empty search string in replace()")
+        if arguments.len == 2:
+            return stringValue(text.replace(oldValue, newValue))
         var remaining = asInt(arguments[2], "replace() count")
         if remaining < 0:
-            return stringValue(replaced)
+            return stringValue(text.replace(oldValue, newValue))
         # apply the limit manually to keep Python's count semantics
         var pieces: seq[string] = @[]
         var position = 0

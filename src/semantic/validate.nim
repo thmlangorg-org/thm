@@ -59,6 +59,8 @@ proc checkExpression(context: Context, expr: Expr) =
         for element in target.elements:
             checkExpression(context, element)
         checkExpression(context, target.rest)
+    of "RestTargetExpr":
+        checkExpression(context, RestTargetExpr(expr).target)
     of "RaiseExpr":
         let raised = RaiseExpr(expr)
         if raised.argument != nil:

@@ -442,14 +442,6 @@ proc dictLookupType(t: TypeRef, key: string): TypeRef =
         return unknownType()
     t.valueType
 
-proc dictKeyTypeFor(t: TypeRef, key: string): TypeRef =
-    if t.isNil or t.kind != tkDict: return strType()
-    for index, existing in t.keys:
-        if existing == key:
-            if index < t.keyTypes.len: return t.keyTypes[index]
-    if t.elementType.isNil or t.elementType.kind == tkUnknown: strType()
-    else: t.elementType
-
 proc withDictEntry(t: TypeRef, key: string, valueType: TypeRef): TypeRef =
     var base = t
     if base.isNil or base.kind != tkDict:
@@ -703,19 +695,6 @@ proc builtinSignature(name: string): tuple[params: seq[Parameter],
     else:
         (@[], unknownType(), "")
 
-proc builtinReturnType(name: string): TypeRef =
-    case name
-    of "int": intType()
-    of "float": floatType()
-    of "str", "repr": strType()
-    of "bool": boolType()
-    of "len": intType()
-    of "list", "sorted", "reversed", "range": listType()
-    of "tuple": TypeRef(kind: tkTuple)
-    of "set": setType()
-    of "type": TypeRef(kind: tkType)
-    else: unknownType()
-
 proc createBuiltins(): Table[string, Symbol] =
     result = initTable[string, Symbol]()
     for name in builtinFunctionNames:
@@ -798,17 +777,6 @@ proc braceSpan(module: ModuleInfo, fromLine, fromColumn: int):
                 return (true, openToken.line, openToken.column,
                         closeToken.endLine, closeToken.endCol)
     (false, 0, 0, 0, 0)
-
-proc registerScope(analyzer: Analyzer, scope: Scope) =
-    scope.startLine = 1
-    scope.startColumn = 1
-    if analyzer.module.tokens.len > 0:
-        scope.endLine = analyzer.module.tokens[^1].endLine
-        scope.endColumn = analyzer.module.tokens[^1].endCol
-    else:
-        scope.endLine = 1
-        scope.endColumn = 1
-    analyzer.module.scopes.add(scope)
 
 proc setScopeSpan(analyzer: Analyzer, scope: Scope, line, column: int) =
     let span = braceSpan(analyzer.module, line, column)
@@ -1230,15 +1198,9 @@ proc updateModule(analysis: Analysis, uri, source: string): ModuleInfo =
 
 # ---- AST analysis ---------------------------------------------------------------
 
-proc inferReturnType(analyzer: var Analyzer, outerScope, functionScope: Scope,
-                     expr: FunctionExpr): TypeRef
-
 proc analyzeExpr(analyzer: var Analyzer, scope: Scope, expr: Expr): TypeRef
 proc bindLoopTarget(analyzer: var Analyzer, scope: Scope, target: Expr,
                     targetType: TypeRef)
-
-proc sourcePos(token: Token): tuple[line, column, endLine, endColumn: int] =
-    (token.line, token.column, token.endLine, token.endCol)
 
 proc analyzeBlock(analyzer: var Analyzer, scope: Scope, statements: seq[Expr],
                   classScope: Symbol = nil): TypeRef =
@@ -1387,43 +1349,6 @@ proc analyzeFunction(analyzer: var Analyzer, scope: Scope, expr: FunctionExpr,
         analyzer.module.exports[symbol.name] = symbol
     symbol
 
-proc inferReturnType(analyzer: var Analyzer, outerScope, functionScope: Scope,
-                     expr: FunctionExpr): TypeRef =
-    ## Best-effort inference of the return type from `return` statements.
-    var collected: seq[TypeRef] = @[]
-    proc collect(scope: Scope, statements: seq[Expr]) =
-        for statement in statements:
-            if statement.isNil: continue
-            if statement of ReturnExpr:
-                let returned = analyzer.analyzeExpr(scope, ReturnExpr(statement).value)
-                if returned.kind != tkUnknown: collected.add(returned)
-            elif statement of IfExpr:
-                let branch = IfExpr(statement)
-                collect(scope, branch.thenBranch)
-                for elifBranch in branch.elifBranches: collect(scope, elifBranch.body)
-                collect(scope, branch.elseBranch)
-            elif statement of WhileExpr:
-                collect(scope, WhileExpr(statement).body)
-                collect(scope, WhileExpr(statement).elseBody)
-            elif statement of ForExpr:
-                collect(scope, ForExpr(statement).body)
-                collect(scope, ForExpr(statement).elseBody)
-            elif statement of BlockExpr:
-                collect(scope, BlockExpr(statement).statements)
-            elif statement of TryExpr:
-                let tried = TryExpr(statement)
-                collect(scope, tried.tryBody)
-                for clause in tried.exceptClauses: collect(scope, clause.body)
-                collect(scope, tried.elseBody)
-                collect(scope, tried.finallyBody)
-            elif statement of SwitchExpr:
-                for clause in SwitchExpr(statement).clauses: collect(scope, clause.body)
-            elif statement of FunctionExpr:
-                discard
-    collect(functionScope, expr.body)
-    for t in collected:
-        result = if result.kind == tkUnknown: t else: coalesce(result, t)
-
 proc analyzeClass(analyzer: var Analyzer, scope: Scope, expr: ClassExpr): Symbol =
     var classToken = Token(kind: Identifier, value: expr.name,
                            line: expr.sourceLoc.line, column: expr.sourceLoc.column,
@@ -1507,13 +1432,6 @@ proc analyzeClass(analyzer: var Analyzer, scope: Scope, expr: ClassExpr): Symbol
         else:
             discard analyzer.analyzeExpr(classScope, statement)
     symbol
-
-proc isCallTo(expr: Expr, name: string): bool =
-    if expr of CallExpr:
-        let callee = CallExpr(expr).callee
-        if callee of IdentifierExpr:
-            return IdentifierExpr(callee).name == name
-    false
 
 proc analyzeLambda(analyzer: var Analyzer, scope: Scope, expr: FunctionExpr): TypeRef =
     let symbol = analyzer.analyzeFunction(scope, expr)
@@ -1701,7 +1619,7 @@ proc inferBinaryType(analyzer: var Analyzer, scope: Scope, expr: BinaryExpr): Ty
         if left.kind == tkFloat or right.kind == tkFloat: return floatType()
         if left.kind == tkInt and right.kind == tkInt: return intType()
         return unknownType()
-    if op in {Sub, Mul, Div, FloorDiv, Mod}:
+    if op in {Sub, Mul, FloorDiv, Mod}:
         if left.kind == tkStr or right.kind == tkStr:
             if op == Mul: return strType()
         if left.kind == tkFloat or right.kind == tkFloat: return floatType()
@@ -1711,7 +1629,15 @@ proc inferBinaryType(analyzer: var Analyzer, scope: Scope, expr: BinaryExpr): Ty
         return boolType()
     if op in {And, Or}:
         return coalesce(left, right)
+    if op == Div:
+        if left.kind in {tkInt, tkFloat} and right.kind in {tkInt, tkFloat}:
+            return floatType()
     if op == Power:
+        if left.kind == tkInt and right.kind == tkInt:
+            if expr.right of IntegerExpr:
+                if IntegerExpr(expr.right).value < 0:
+                    return floatType()
+            return intType()
         return floatType()
     unknownType()
 
@@ -2125,6 +2051,9 @@ proc analyzeExpr(analyzer: var Analyzer, scope: Scope, expr: Expr): TypeRef =
         var innerScope = newScope(scope, scBlock)
         for clause in comprehension.clauses:
             let iterableType = analyzer.analyzeExpr(innerScope, clause.iterable)
+            if clause.targetExpr != nil:
+                analyzer.bindLoopTarget(innerScope, clause.targetExpr,
+                    elementTypeOf(iterableType))
             if clause.target.len > 0:
                 define(innerScope, analyzer.makeSymbol(clause.target, skLoopVar,
                     elementTypeOf(iterableType), expr.sourceLoc.line, expr.sourceLoc.column,
@@ -2281,12 +2210,6 @@ proc closeDocument*(analysis: Analysis, uri: string) =
                 discard
 
 # ---- queries ------------------------------------------------------------------
-
-proc findModule(analysis: Analysis, uri: string): ModuleInfo =
-    if uri in analysis.modules: return analysis.modules[uri]
-    let path = uriToPath(uri)
-    if path.len > 0 and path in analysis.byPath: return analysis.byPath[path]
-    nil
 
 proc scopeAt*(module: ModuleInfo, line, column: int): Scope =
     ## Innermost scope whose span contains the 0-based position.
@@ -2452,32 +2375,6 @@ proc resolveImportedModule(analysis: Analysis, module: ModuleInfo,
     let path = resolveImportPath(analysis, moduleName, 0, module)
     if path.len == 0: return nil
     ensureModule(analysis, "file://" & path, path, moduleName)
-
-proc completeExpression(analysis: Analysis, module: ModuleInfo,
-                        scope: Scope): seq[CompletionItem] =
-    result = @[]
-    var seen = initHashSet[string]()
-    var cursorScope = scope
-    while cursorScope != nil:
-        for name, symbol in cursorScope.symbols:
-            if name in seen: continue
-            seen.incl(name)
-            let info = symbolKindsForCompletion(symbol)
-            result.add(CompletionItem(label: name, kind: info.kind,
-                                      detail: info.detail,
-                                      documentation: symbol.documentation))
-        cursorScope = cursorScope.parent
-    for name, symbol in module.exports:
-        if name in seen: continue
-        seen.incl(name)
-        let info = symbolKindsForCompletion(symbol)
-        result.add(CompletionItem(label: name, kind: info.kind, detail: info.detail))
-    for name, symbol in analysis.builtins:
-        if name in seen: continue
-        seen.incl(name)
-        let info = symbolKindsForCompletion(symbol)
-        result.add(CompletionItem(label: name, kind: info.kind, detail: info.detail,
-                                  documentation: symbol.documentation))
 
 proc completionForModule(analysis: Analysis, module: ModuleInfo, scope: Scope,
                          moduleName: string): seq[CompletionItem] =

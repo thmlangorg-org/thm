@@ -1,5 +1,5 @@
 /*
- * thm.h - C ABI for Thm native modules (ABI version 2).
+ * src/ABI/thm.h - C ABI for Thm native modules (ABI version 2).
  *
  * A native module is a shared library (.so on Linux, .dll on Windows,
  * .dylib on macOS) that implements one entry point:
@@ -237,8 +237,9 @@ typedef thm_value *(*thm_cfunc)(thm_module *module, thm_args *args);
  * catches C++ exceptions and converts them into a recorded RuntimeError (the
  * callback returns NULL), so a C++ exception never unwinds through the host's
  * C frames. C modules get the callback unchanged (C has no exceptions).
- * The pool holds THM_CXX_CALLBACK_SLOTS callbacks; more than that passes the
- * raw callback through. The host is single-threaded.
+ * The pool holds THM_CXX_CALLBACK_SLOTS callbacks. Callback registration
+ * beyond the pool is rejected with NULL so a C++ exception can never pass
+ * through an unwrapped raw callback. The host is single-threaded.
  */
 #define THM_CXX_CALLBACK_SLOTS 32
 #if defined(__cplusplus)
@@ -458,7 +459,7 @@ static inline thm_cfunc thm_cxx_wrap_callback(thm_cfunc fn) {
         thm_cxx_callback_slots[slot] = fn;
         return thm_cxx_trampolines[slot];
     }
-    return fn;
+    return NULL;
 }
 #endif
 

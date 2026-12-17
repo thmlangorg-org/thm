@@ -470,6 +470,8 @@ proc withSource*(self: Interpreter, source: string) =
 
 proc lookup*(self: Interpreter, name: string): tuple[found: bool,
         value: Value] =
+    if self.environment.globalNames.hasKey(name):
+        return self.environment.root().lookup(name)
     self.environment.lookup(name)
 
 proc defineGlobal*(self: Interpreter, name: string, value: Value) =
@@ -488,8 +490,7 @@ proc setVariable*(self: Interpreter, name: string, value: Value,
             self.normalizeError("SyntaxError", "no binding for nonlocal '" & name &
                                 "'", self.currentLocation(IdentifierExpr(name: name)))
         return
-    if not self.environment.assign(name, value):
-        self.environment.define(name, value)
+    self.environment.define(name, value)
 
 # ---- exceptions -------------------------------------------------------------
 
@@ -869,7 +870,21 @@ proc evalBinary(self: Interpreter, operatorKind: TokenKind, leftValue,
             of ShiftLeft:
                 if rightValue.intValue < 0:
                     self.normalizeError("ValueError", "negative shift count", location)
-                return intValue(leftValue.intValue shl rightValue.intValue)
+                let shift = rightValue.intValue
+                if shift >= 64:
+                    self.normalizeError("OverflowError",
+                                        "integer shift count is too large", location)
+                let left = leftValue.intValue
+                if left != 0 and shift >= 63:
+                    self.normalizeError("OverflowError",
+                                        "integer left shift overflow", location)
+                if left != 0 and shift > 0:
+                    let factor = 1 shl shift
+                    if left > high(int) div factor or
+                            left < low(int) div factor:
+                        self.normalizeError("OverflowError",
+                                            "integer left shift overflow", location)
+                return intValue(left shl shift)
             else:
                 if rightValue.intValue < 0:
                     self.normalizeError("ValueError", "negative shift count", location)
@@ -1330,7 +1345,8 @@ proc bindArguments(self: Interpreter, function: FunctionObj,
             result.define(parameter.name, tupleValue(collected))
         elif parameter.isKwargs:
             break
-        elif positionalIndex < positional.len and not seenKeyword.hasKey(parameter.name):
+        elif positionalIndex < positional.len and
+             not seenKeyword.hasKey(parameter.name) and not parameter.keywordOnly:
             let value = positional[positionalIndex]
             self.checkAnnotation(parameter.name, parameter.typeName, value, location,
                                  typeVariables)
@@ -1350,7 +1366,10 @@ proc bindArguments(self: Interpreter, function: FunctionObj,
                                  typeVariables)
             result.define(parameter.name, value)
         elif parameter.defaultValue != nil:
-            result.define(parameter.name, function.defaults[index])
+            let value = function.defaults[index]
+            self.checkAnnotation(parameter.name, parameter.typeName, value, location,
+                                 typeVariables)
+            result.define(parameter.name, value)
         elif parameter.keywordOnly:
             self.normalizeError("TypeError", function.name &
                                 "() missing required keyword-only argument: '" &
@@ -1425,6 +1444,10 @@ proc executeFunction(self: Interpreter, function: FunctionObj, arguments: seq[Va
                 resultValue = noneValue()
         result = resultValue
     except ReturnSignal as returned:
+        if function.returnType.len > 0:
+            self.checkAnnotation(function.name & " return", function.returnType,
+                                 returned.value, location,
+                                 function.generics)
         result = returned.value
     finally:
         dec self.callDepth

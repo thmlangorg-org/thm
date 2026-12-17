@@ -15,7 +15,6 @@
 
 # Runtime values are declared in `value.nim` and re-exported here.
 
-import std/tables
 import token
 import value
 

@@ -512,7 +512,6 @@ proc isMultilineQuote(self: Lexer, quote: char): bool =
     self.peek() == quote and self.peek(1) == quote and self.peek(2) == quote
 
 proc readString(self: var Lexer) =
-    let start = self.pos
     let startLine = self.line
     let startCol = self.column
     let quote = self.peek()

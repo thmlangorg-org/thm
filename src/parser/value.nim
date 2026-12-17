@@ -200,8 +200,6 @@ proc setSet*(value: Value, items: seq[Value]) =
 
 # ---- reference sharing -------------------------------------------------------
 
-from std/sequtils import toSeq
-
 proc share*(value: Value): Value =
     ## Containers are shared through their heap cell, so a plain copy already
     ## shares them; this helper documents intent at lookup sites.

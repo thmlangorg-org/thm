@@ -17,8 +17,7 @@ jobs:
         with:
           nim-version: '2.0.16'
       - run: nimble test -y
-      - run: nim c -d:release src/thm.nim
-      - run: nim c -d:release src/thmlsp.nim
+      - run: nimble release -y
 
   release-smoke:
     runs-on: ubuntu-latest
@@ -27,25 +26,36 @@ jobs:
       - uses: jiro4989/setup-nim-action@v2
         with:
           nim-version: '2.0.16'
-      - run: nim c -d:release src/thm.nim
-      - run: nim c -d:release src/thmlsp.nim
+      - run: nimble release -y
       - name: Run examples
         shell: bash
         run: |
-          ./src/thm examples/hello.thm
-          ./src/thm examples/production_demo.thm
-          ./src/thm examples/exception_handling.thm
-          bash tests/cli_smoke.sh ./src/thm
-          if ./src/thm examples/runtime_error.thm; then
+          ./build/thm examples/hello.thm
+          ./build/thm examples/production_demo.thm
+          ./build/thm examples/exception_handling.thm
+          bash tests/cli_smoke.sh ./build/thm
+          if ./build/thm examples/runtime_error.thm; then
             echo 'runtime_error.thm unexpectedly succeeded' >&2
             exit 1
           fi
-          python3 tests/lsp_protocol.py ./src/thmlsp
+          python3 tests/lsp_protocol.py ./build/thmlsp
       - name: Package extension
-        working-directory: ${{ hashFiles('vscode/package.json') != '' && 'vscode' || 'vscode-thm' }}
+        if: ${{ hashFiles('vscode-thm/package.json') != '' }}
+        working-directory: vscode-thm
         run: |
           npm ci
           npm test
           npm run package
+      - name: Verify extension package
+        shell: bash
+        run: |
+          extension_file=$(node -p "const p=require('./vscode-thm/package.json'); p.name+'-'+p.version+'.vsix'")
+          test -f "vscode-thm/${extension_file}"
+      - name: Upload extension package
+        uses: actions/upload-artifact@v4
+        with:
+          name: thm-language-support-vsix
+          path: vscode-thm/*.vsix
+          if-no-files-found: error
       - name: Check release versions
         run: node scripts/check-version.js

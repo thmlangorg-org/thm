@@ -2,8 +2,8 @@
 
 This guide covers building a Thm native extension in C, C++ and Nim. Every
 example uses the current C ABI (`ABI version 2`): `int thm_module_init(thm_module *m)`.
-The canonical C declarations and inline helpers are in [`thm.h`](thm.h); the
-general extension API is summarized in [`create.extension.md`](create.extension.md).
+The canonical C declarations and inline helpers are in [`src/ABI/thm.h`](src/ABI/thm.h); this
+guide documents the supported extension API and lifecycle.
 
 ## What we will build
 
@@ -29,7 +29,7 @@ both entry points, the loader prefers the new ABI.
 - The Thm executable and the `thm.h` from this repository.
 - A C and C++ compiler (`cc`/`gcc` and `c++`/`g++`) for C/C++ modules.
 - Nim 2.0.16+ and its C compiler for Nim modules.
-- Run the Linux build commands from the repository root so `-I.` finds
+- Run the Linux build commands from the repository root so `-Isrc/ABI` finds
   `thm.h`; otherwise adjust the include path.
 
 ```sh
@@ -183,27 +183,9 @@ inside your callback and report them with `thm_error`.
 `greet.nim`:
 
 ```nim
-{.emit: "#include \"thm.h\"".}
+import src/ABI/thm_abi
 
-type
-  ThmModule {.importc: "thm_module", header: "thm.h", incompleteStruct.} = object
-  ThmArgs {.importc: "thm_args", header: "thm.h", incompleteStruct.} = object
-  ThmValue {.importc: "thm_value", header: "thm.h", incompleteStruct.} = object
-  ThmCallback = proc(module: ptr ThmModule, args: ptr ThmArgs): ptr ThmValue {.cdecl.}
-
-# C inline helpers declared in thm.h. nodecl means the header supplies them.
-proc thmFunction(module: ptr ThmModule, name: cstring, callback: ThmCallback,
-                 minArgs, maxArgs: cint)
-    {.importc: "thm_function", nodecl.}
-proc thmInt(module: ptr ThmModule, value: clonglong): ptr ThmValue
-    {.importc: "thm_int", nodecl.}
-proc thmString(module: ptr ThmModule, value: cstring): ptr ThmValue
-    {.importc: "thm_string", nodecl.}
-proc thmArgString(module: ptr ThmModule, args: ptr ThmArgs,
-                  index: cint, ok: ptr cint): cstring
-    {.importc: "thm_arg_string", nodecl.}
-proc thmError(module: ptr ThmModule, exceptionName, message: cstring)
-    {.importc: "thm_error", nodecl.}
+# thm_abi.nim exports the ABI 2.0 version symbols automatically.
 
 proc answer(module: ptr ThmModule, args: ptr ThmArgs): ptr ThmValue {.cdecl.} =
   discard args
@@ -234,11 +216,11 @@ THM_EXPORT const int thm_abi_minor = 0;
 Linux build:
 
 ```sh
-nim c --app:lib --noMain:on --passC:-I. --out:greet.so greet.nim
+nim c --app:lib --noMain:on --passC:-Isrc/ABI --out:greet.so greet.nim
 ```
 
 `--app:lib` builds a shared library, `--noMain:on` omits a standalone `main`,
-and `--passC:-I.` lets the generated C code find `thm.h`. In Nim, callbacks
+and `--passC:-Isrc/ABI` lets the generated C code find `thm.h`. In Nim, callbacks
 and the exported entry point use the C calling convention (`cdecl`). Nim
 exceptions are caught by the host's exception boundary and converted to ABI
 errors; still, return `nil` after calling `thmError`.

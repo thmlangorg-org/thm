@@ -68,7 +68,7 @@ proc readNativeAbiVersion(handle: LibHandle, path: string): AbiStatus =
     ## compiled against through the `thm_abi_version` (major) and
     ## `thm_abi_minor` (minor) symbols exported by THM_MODULE_INIT().
     ##
-    ## Policy (documented in thm.h and create.native.extension.md):
+    ## Policy (documented in src/ABI/thm.h and create.native.extension.md):
     ##  - module major must equal the host's THM_ABI_VERSION;
     ##  - module minor must be <= the host's THM_ABI_MINOR;
     ##  - a module exporting neither symbol is a legacy ABI 1 module and is

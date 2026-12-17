@@ -269,3 +269,58 @@ values = [n * n for n in [1, 2, 3] if n > 1]
 values[0] + values[1]
 """)
         check results[^1].intValue == 13
+
+    test "normal assignment creates a function-local binding":
+        let results = runSource("""
+x = 1
+func f() do {
+    x = 2
+}
+f()
+x
+""")
+        check results[^1].intValue == 1
+
+    test "global declarations affect reads and writes":
+        let results = runSource("""
+x = "global"
+func outer() do {
+    x = "outer"
+    func inner() do {
+        global x
+        return x
+    }
+    return inner()
+}
+outer()
+""")
+        check results[^1].stringValue == "global"
+
+    test "unicode case and dict copy preserve original values":
+        let results = runSource("""
+lowered = "É".lower()
+uppered = "é".upper()
+d = {(1, 2): "v"}
+c = d.copy()
+[lowered, uppered, c[(1, 2)]]
+""")
+        check results[^1].listValue[0].stringValue == "é"
+        check results[^1].listValue[1].stringValue == "É"
+        check results[^1].listValue[2].stringValue == "v"
+
+    test "replace count semantics and shift overflow are explicit":
+        let results = runSource("""
+[ "aXa".replace("X", "Y", -1), "aaaa".replace("a", "b", 2)]
+""")
+        check results[^1].listValue[0].stringValue == "aYa"
+        check results[^1].listValue[1].stringValue == "bbaa"
+        let caught = runSource("""
+caught = false
+try do {
+    1 << 63
+} except OverflowError do {
+    caught = true
+}
+caught
+""")
+        check caught[^1].boolValue

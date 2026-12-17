@@ -1,6 +1,2 @@
 
-import fs
-
-text = fs.read_file("thm")
-
-write(text)
+write("Hello from Thm")

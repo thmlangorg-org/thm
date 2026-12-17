@@ -64,6 +64,13 @@ func f(a, *, b=2) do {
 f(1) * 10 + f(1, b=10)
 """)
         check results[^1].intValue == 41
+        expect CatchableError:
+            discard runSource("""
+func f(*, x) do {
+    return x
+}
+f(7)
+""")
 
     test "zero-parameter function and trailing comma":
         check runSource("func f() do {\n    return 5\n}\nf()")[^1].intValue == 5
@@ -80,3 +87,9 @@ f(1) * 10 + f(1, b=10)
             discard runSource("func f(a, *a) do {\n    return a\n}")
         expect CatchableError:
             discard runSource("func f(a, **a) do {\n    return a\n}")
+
+    test "default and return annotations are enforced":
+        expect CatchableError:
+            discard runSource("func f(x:int = \"bad\") do { return x }\nf()")
+        expect CatchableError:
+            discard runSource("func f() -> int do { return \"bad\" }\nf()")

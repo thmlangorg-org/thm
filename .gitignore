@@ -6,6 +6,9 @@ thmlsp
 src/thm
 src/thmlsp
 tests/test_ast
+tests/test_analyzer
+tests/test_fixes
+tests/test_native_abi
 tests/test_lexer
 tests/test_parser
 tests/test_switch

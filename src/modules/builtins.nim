@@ -18,7 +18,6 @@ import std/hashes
 import ../parser/ast
 import ../runtime/values
 import ../runtime/methods
-import ../runtime/errors
 
 type
     BuiltinFn* = proc(interpreter: RootRef, arguments: seq[Value],

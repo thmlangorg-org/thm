@@ -7,6 +7,7 @@ syntax. Blocks use `do { ... }` or Bangla `কর { ... }`.
 
 ```sh
 nimble test -y
+nimble release -y
 nim c -r src/thm.nim examples/production_demo.thm
 ```
 
@@ -22,15 +23,15 @@ intended to be launched by an editor rather than run interactively.
 
 ## Visual Studio Code
 
-The VS Code client and syntax support are in [`vscode/`](vscode/README.md).
+The VS Code client and syntax support are in [`vscode-thm/`](vscode-thm/README.md).
 Install the language server above, install the extension from its generated
 VSIX, then open a `.thm` file. By default the extension launches `thmlsp` from
 `PATH`; set `thm.languageServer.path` to an absolute executable path if needed.
 The server provides parser and semantic validation diagnostics. Completion,
-hover, go to definition, references, signature help, and document symbols are
-basic lexical heuristics; shadowing, imports, and class members can produce
-inaccurate results. It does not provide type inference or Python-compatible
-static checking.
+hover, go to definition, references, signature help, and document symbols use
+the AST-based semantic analyzer. It resolves common local and imported
+symbols and infers types from annotations, literals, and function signatures;
+inference remains limited and is not Python-compatible static checking.
 
 ## Run a program
 
@@ -39,6 +40,34 @@ thm examples/production_demo.thm
 thm -I /path/to/modules program.thm
 thm -I /path/to/modules program.thm hello 123
 ```
+
+## Architecture and runtime
+
+The runtime pipeline is lexer → parser and AST → semantic validation →
+interpreter. The interpreter uses nested environments for scopes and a shared
+value model for built-ins, classes, exceptions, collections, generators, and
+modules. The loader resolves source modules and packages, caches initialized
+modules, and can load native libraries when `--allow-native` is set.
+
+The implementation is organized under `src/parser/`, `src/semantic/`,
+`src/interpreter/`, `src/environment/`, `src/runtime/`, `src/loader/`, and
+`src/modules/`. `src/thm.nim` provides the command line interface;
+`src/thmlsp.nim` provides the language server. The public native extension
+header is [`src/ABI/thm.h`](src/ABI/thm.h); ABI and module lifecycle details are in
+[`create.native.extension.md`](create.native.extension.md).
+
+Type annotations are enforced at runtime and also inform basic editor
+inference. There is no static type checker. Async/await, file I/O, `with`, and
+`open()` are not implemented. See [feature status](docs/features.md) and
+[syntax](docs/syntax.md) for the supported language details.
+
+## Testing and release builds
+
+`nimble test -y` runs the Nim unit/regression suites, native ABI tests,
+interpreter CLI smoke checks, both LSP protocol/feature suites, the VS Code
+client lifecycle tests, and release metadata validation. `nimble release -y`
+builds optimized `build/thm` and `build/thmlsp` executables. Run the examples
+with `./build/thm examples/hello.thm` after a release build.
 
 Modules are searched in the importing file's directory, then in the shared
 library directories `~/.thm/lib` and `lib/` next to the `thm` executable.

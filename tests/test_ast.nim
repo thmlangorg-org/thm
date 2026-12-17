@@ -127,7 +127,7 @@ suite "AST":
 
     test "finally runs through return":
         var lexer = newLexer(
-            "x = 0\nfunc test() do { try do { return 42 } finally do { x = x + 1 } }\ny = test()",
+            "x = 0\nfunc test() do { global x\ntry do { return 42 } finally do { x = x + 1 } }\ny = test()",
             "test.thm"
         )
         var parser = newParser(lexer.tokenize())

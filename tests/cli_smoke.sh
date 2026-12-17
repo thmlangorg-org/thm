@@ -2,6 +2,9 @@
 set -euo pipefail
 
 cli=${1:-./src/thm}
+if [[ ! -x "$cli" && -x "$cli.exe" ]]; then
+  cli="$cli.exe"
+fi
 tmp=$(mktemp --suffix=.thm)
 trap 'rm -f "$tmp"' EXIT
 

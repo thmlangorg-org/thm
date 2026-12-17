@@ -18,8 +18,8 @@ proc freshRoot(label: string): string =
     createDir(result)
 
 proc headerDir(): string =
-    ## Directory containing thm.h (repository root).
-    parentDir(parentDir(currentSourcePath()))
+    ## Directory containing the canonical thm.h.
+    parentDir(parentDir(currentSourcePath())) / "src" / "ABI"
 
 proc compileModule(root, name, source, ext = ".c"): string =
     ## Writes `source` as `name & ext` and builds `name.so` next to it.
@@ -156,6 +156,38 @@ THM_MODULE_INIT() {
                 let main = root / "main.thm"
                 writeFile(main, "import native_cpp\nnative_cpp.greet(\"C++\")\n")
                 check runFile(main, allowNative = true)[^1].stringValue == "Hello, C++"
+
+    test "C++ callback pool exhaustion is rejected safely":
+        when defined(linux):
+            let root = freshRoot("cpp_callback_limit")
+            var functions = ""
+            var calls = ""
+            for index in 0 .. 32:
+                functions.add("static thm_value *fn" & $index &
+                    "(thm_module *m, thm_args *args) {\n" &
+                    "    (void)args;\n" &
+                    "    throw " & $index & ";\n" &
+                    "    return thm_none(m);\n}\n")
+                calls.add("    thm_function(m, \"fn" & $index & "\", fn" & $index &
+                    ", 0, 0);\n")
+            let source = """
+#include "thm.h"
+""" & functions & """
+THM_MODULE_INIT() {
+""" & calls & """    return 0;
+}
+"""
+            let library = compileModule(root, "cpp_callback_limit", source, ".cpp")
+            if library.len == 0:
+                skip()
+            else:
+                let main = root / "main.thm"
+                writeFile(main, "import cpp_callback_limit\n")
+                try:
+                    discard runFile(main, allowNative = true)
+                    check false
+                except ThmError as error:
+                    check "callback" in error.detail
 
     test "incompatible ABI versions are rejected before initialization":
         when defined(linux):
@@ -675,6 +707,44 @@ THM_MODULE_INIT() {
                 let main = root / "main.thm"
                 writeFile(main, "import finalizer_mod\nfinalizer_mod.touch()\n")
                 check runFile(main, allowNative = true)[^1].boolValue
+                check fileExists(marker)
+                check readFile(marker) == "done"
+
+    test "module finalizer runs when program execution fails":
+        when defined(linux):
+            let root = freshRoot("finalizer_error")
+            let marker = root / "finalized.txt"
+            let source = """
+#include "thm.h"
+#include <stdio.h>
+static thm_value *touch(thm_module *m, thm_args *args) {
+    (void)args;
+    return thm_bool(m, 1);
+}
+static void finalize(thm_module *m) {
+    (void)m;
+    FILE *file = fopen("__MARKER__", "w");
+    if (file != NULL) {
+        fputs("done", file);
+        fclose(file);
+    }
+}
+THM_MODULE_INIT() {
+    thm_set_finalizer(m, finalize);
+    thm_function(m, "touch", touch, 0, 0);
+    return 0;
+}
+"""
+            let library = compileModule(root, "finalizer_error_mod",
+                source.replace("__MARKER__", marker.replace("\\", "\\\\")))
+            if library.len == 0:
+                skip()
+            else:
+                let main = root / "main.thm"
+                writeFile(main,
+                    "import finalizer_error_mod\nfinalizer_error_mod.touch()\nraise ValueError(\"fail\")\n")
+                expect ThmError:
+                    discard runFile(main, allowNative = true)
                 check fileExists(marker)
                 check readFile(marker) == "done"
 

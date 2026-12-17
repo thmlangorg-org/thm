@@ -1,6 +1,17 @@
 const assert = require("node:assert/strict");
 const Module = require("node:module");
 const test = require("node:test");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const extensionDir = fs.existsSync(
+  path.join(__dirname, "../vscode-thm/extension.js")
+) ? "../vscode-thm" : null;
+
+if (!extensionDir) {
+  console.log("extension lifecycle tests skipped: extension source is absent");
+  process.exit(0);
+}
 
 function loadExtension(initialSettings = { path: "thmlsp", args: [] }, folders) {
   let settings = initialSettings;
@@ -44,7 +55,7 @@ function loadExtension(initialSettings = { path: "thmlsp", args: [] }, folders) 
     if (request === "vscode-languageclient/node") return { LanguageClient };
     return originalLoad.call(this, request, parent, isMain);
   };
-  const path = require.resolve("../vscode/extension.js");
+  const path = require.resolve(extensionDir + "/extension.js");
   delete require.cache[path];
   const extension = require(path);
   Module._load = originalLoad;

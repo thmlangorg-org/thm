@@ -2,7 +2,7 @@
 # Native module ABI for Thm.
 #
 # Native libraries (`.so` on Linux, `.dll` on Windows, `.dylib` on macOS)
-# implement the C entry point declared in `thm.h`:
+# implement the C entry point declared in `src/ABI/thm.h`:
 #
 #     int thm_module_init(thm_module *module);
 #
@@ -401,14 +401,6 @@ proc clearErrorRaw(builder: ThmModuleBuilder) =
         builder.pendingErrorName = ""
         builder.pendingErrorMessage = ""
 
-proc hasErrorRaw(builder: ThmModuleBuilder): bool =
-    if builder == nil:
-        return false
-    let context = currentContext(builder)
-    if context != nil:
-        return context.errorName.len > 0 or context.errorMessage.len > 0
-    builder.pendingErrorName.len > 0 or builder.pendingErrorMessage.len > 0
-
 proc errorFromException(error: ref Exception): tuple[name, message: string] =
     ## Convert a Nim exception raised inside an ABI function into a Thm
     ## error name/message. Tagged ValueError ("Name\0message") keeps its name.
@@ -442,15 +434,6 @@ proc initHostThread*() =
     ## the host-wide owner thread is the importing thread even before the
     ## first ABI call.
     bindHostThread()
-
-template abiThreadGuard(requiredBuilder: ThmModuleBuilder, body: untyped) =
-    ## Host-wide single-thread enforcement for module-less entry points: a
-    ## call from any thread other than the owner returns immediately, before
-    ## touching shared state. `result` is the proc's initial (failure) value.
-    when not hostThreadMatches():
-        return
-    else:
-        body
 
 template abiBody(m: ThmModuleHandle, body: untyped) =
     ## Exception boundary for every exported C ABI entry point that receives

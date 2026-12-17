@@ -9,7 +9,6 @@
 #
 
 import ../parser/ast
-import ../parser/token
 import ../errors/error
 
 type

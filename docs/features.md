@@ -10,8 +10,9 @@ features. Syntax details and executable examples are in [syntax.md](syntax.md).
 | `async` / `await` | Parsed, then rejected by semantic validation |
 | `with`, `open()`, file I/O module | Not implemented and intentionally not exposed |
 | LSP diagnostics | Lexer, parser, and semantic validation diagnostics |
-| LSP completion, hover, signature help, navigation, references, symbols | Basic lexical heuristics; not scope or AST resolved |
-| LSP type inference and flow-sensitive narrowing | Not implemented |
+| LSP completion, hover, signature help, navigation, references, symbols | AST-based semantic analysis; common local and imported symbols are resolved |
+| LSP type inference | Basic inference from annotations, literals, function signatures, and member access; not full static type checking |
+| LSP flow-sensitive narrowing | Not implemented |
 | VS Code extension | Syntax support and a client for the separately built `thmlsp` server |
 
 Thm is an independent language with selected Python-inspired syntax. It does

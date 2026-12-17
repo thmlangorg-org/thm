@@ -1,7 +1,6 @@
 import std/unittest
 import std/os
 import std/strutils
-import std/tables
 import std/options
 import std/sequtils
 import ../src/semantic/analyzer

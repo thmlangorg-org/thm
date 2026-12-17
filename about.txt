@@ -4,7 +4,7 @@ Thm Language
 Thm is a dynamically typed, interpreted language that accepts both English and
 Bangla keywords. Syntax blocks use `do { ... }` or the Bangla equivalent
 `কর { ... }`. Thm has its own `do { ... }` block syntax and is not Python: there is no
-`with`, no `open()`, and no standard library. The implementation includes a
+`with`, no `open()`, and no general-purpose standard library. The implementation includes a
 lexer, statement/expression parser, visitor AST, runtime environments,
 functions, classes, collections, control flow (including JavaScript-style
 `switch`/`case`), exceptions, generators, comprehensions, `global`/`nonlocal`,
@@ -12,7 +12,18 @@ imports and packages, type annotations, and built-in calls. `async`/`await` are
 parsed but rejected by the semantic validator until a scheduler exists.
 Runtime and syntax diagnostics are formatted for `.thm` sources. Unhandled
 exceptions show a traceback-style location and exception name/message without
-Nim implementation frames.
+Nim implementation frames. Type annotations are checked by the runtime; the
+semantic analyzer supports editor queries and basic type inference but does not
+implement a static type checker.
+
+Execution pipeline
+------------------
+The command line reads a source file and passes it through the lexer, parser,
+semantic validator, and interpreter in that order. Source modules are resolved
+by the loader, executed in the interpreter, and cached after initialization.
+The command line accepts repeatable `-I <path>` search paths and script
+arguments after the source filename. Native shared libraries require the
+explicit `--allow-native` option.
 
 English/Bangla keyword pairs
 ----------------------------
@@ -52,7 +63,19 @@ Project layout
 * `src/interpreter/` - expression evaluation
 * `src/errors/` - structured syntax and traceback errors
 * `src/loader/` - module resolution (`-I`, packages, relative imports)
-* `src/modules/` - built-in functions (not a standard library)
+* `src/modules/` - built-in functions, system values, and native ABI
 * `src/environment/` - lexical scopes
+* `src/runtime/` - runtime values, collection methods, and exceptions
+* `src/semantic/` - language validation and the LSP symbol/type analyzer
+* `src/thm.nim` - command line interpreter
+* `src/thmlsp.nim` - Language Server Protocol server
 * `docs/` - language documentation
 * `examples/` - runnable examples
+
+Build and test
+--------------
+Install Nim 2.0.16 or newer, then run `nimble test -y` for the unit,
+regression, native ABI, CLI, LSP, extension lifecycle, and version checks.
+Run `nimble release -y` to build optimized executables under `build/`.
+The CI workflow tests Linux and Windows builds; native shared-library ABI
+tests currently run only on Linux.
