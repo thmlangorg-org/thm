@@ -40,6 +40,32 @@ Dictionary entries may be accessed with brackets or with dot notation.
 falls back to the dictionary key `"name"`; a missing key raises `AttributeError`.
 `d["name"]` behaves as before.
 
+## Type aliases (`typedef`)
+
+```thm
+typedef colors = "red" | "green" | "blue"
+typedef u = {name:str, age:int, lang:["python", "javascript"], fav_color:"red" | "green"}
+typedef users = list[u]
+typedef mylist = list[int] | list[float]
+typedef ls = ["sobuj", "masum", "juyel"]
+typedef intCallBack = func():int do{}
+typedef mystr = str
+
+func pick(c: colors) -> colors do { return c }
+```
+
+A `typedef` name can be used in parameter and variable annotations. The right
+hand side is any type expression:
+
+- built-in and user types: `int`, `str`, `list[int]`, `dict[str, int]`, `User`
+- unions: `int | str | none`
+- literal values: `"red" | "green"`, `1 | 2 | 3`, `true | false`
+- literal lists: `["sobuj", "masum"]` (a value must be one of the listed
+  values; a list value's elements must all be listed)
+- object types: `{name:str, age:int}` (a dict containing these keys with
+  matching value types)
+- function types: `func(a:int):int do{}` (any callable matches)
+
 ## Functions
 
 ```thm

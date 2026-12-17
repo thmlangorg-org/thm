@@ -42,7 +42,7 @@ jobs:
           fi
           python3 tests/lsp_protocol.py ./src/thmlsp
       - name: Package extension
-        working-directory: vscode
+        working-directory: ${{ hashFiles('vscode/package.json') != '' && 'vscode' || 'vscode-thm' }}
         run: |
           npm ci
           npm test

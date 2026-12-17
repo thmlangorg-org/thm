@@ -13,7 +13,44 @@ import std/tables
 import std/strutils
 import std/math
 import std/sets
+import std/unicode
 import ../parser/ast
+
+# ---- character (code point) helpers ------------------------------------------
+proc runeCount*(text: string): int =
+    ## Number of Unicode code points in `text` (invalid bytes count as one).
+    runeLen(text)
+
+proc runeStrings*(text: string): seq[string] =
+    ## One string per Unicode code point; iterating/indexing strings uses these.
+    for rune in runes(text):
+        result.add($rune)
+
+proc runeStartBytes*(text: string): seq[int] =
+    ## Byte offset of every code point, plus a final sentinel `text.len`.
+    var offset = 0
+    while offset < text.len:
+        result.add(offset)
+        let size = runeLenAt(text, offset)
+        offset += (if size > 0: size else: 1)
+    result.add(text.len)
+
+proc runeSlice*(text: string, runeStart, runeStop: int): string =
+    ## Substring by code point index (an empty range yields "").
+    if runeStop <= runeStart:
+        return ""
+    let offsets = runeStartBytes(text)
+    let runeTotal = offsets.len - 1
+    let start = clamp(runeStart, 0, runeTotal)
+    let stop = clamp(runeStop, 0, runeTotal)
+    text[offsets[start] ..< offsets[stop]]
+
+proc byteToRuneIndex*(text: string, byteIndex: int): int =
+    ## Code point index of the character containing `byteIndex`.
+    let offsets = runeStartBytes(text)
+    result = 0
+    for i in 0 ..< offsets.len - 1:
+        if offsets[i] <= byteIndex: result = i else: break
 
 var callReprHook*: proc(value: Value): string = nil
 
@@ -105,7 +142,9 @@ proc reprImpl(value: Value, seen: var seq[pointer]): string
 
 proc originalKey*(key: string): string =
     ## Inverse of the tagged encoding used by `hashKey`.
-    if key.len > 1 and key[0] == 's' and key[1] == ':': key[2 .. ^1] else: key
+    if key.len > 1 and key[0] == 's' and key[1] == ':': key[2 .. ^1]
+    elif key.len > 1 and key[0] == 'i' and key[1] == ':': key[2 .. ^1]
+    else: key
 
 proc compoundId(value: Value): pointer =
     case value.kind
@@ -341,6 +380,19 @@ proc isHashable*(value: Value): bool =
             if not isHashable(item): return false
         true
     else: true
+
+proc originalKeyValue*(key: string): Value =
+    ## Best-effort inverse of `hashKey` for dict entries whose original key
+    ## value was not recorded.
+    if key.len > 2 and key[0] == 'i' and key[1] == ':':
+        try: return intValue(parseBiggestInt(key[2 .. ^1]))
+        except ValueError: discard
+    if key.len > 1 and key[0] == 's' and key[1] == ':':
+        return stringValue(key[2 .. ^1])
+    if key == "b:t": return boolValue(true)
+    if key == "b:f": return boolValue(false)
+    if key == "n": return noneValue()
+    stringValue(key)
 
 proc hashKey*(value: Value): string =
     ## Canonical key for dict/set. Equal values produce equal keys (1 and 1.0

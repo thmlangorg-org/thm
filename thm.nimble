@@ -20,6 +20,7 @@ task test, "Run all test suites":
   exec "nim c -r --nimcache:nimcache/test_semantic --out:tests/test_semantic tests/test_semantic.nim"
   exec "nim c -r --nimcache:nimcache/test_classes --out:tests/test_classes tests/test_classes.nim"
   exec "nim c -r --nimcache:nimcache/test_imports --out:tests/test_imports tests/test_imports.nim"
+  exec "nim c -r -d:nimCallDepthLimit=10000 --nimcache:nimcache/test_fixes --out:tests/test_fixes tests/test_fixes.nim"
 
 task build, "Build the THM executable":
   exec "nim c -d:release src/thm.nim"

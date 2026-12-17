@@ -22,6 +22,13 @@ import std/tables
 import ../parser/value
 import ../modules/native_abi
 
+when defined(windows):
+    const NativeLibrarySuffix* = ".dll"
+elif defined(macosx):
+    const NativeLibrarySuffix* = ".dylib"
+else:
+    const NativeLibrarySuffix* = ".so"
+
 type
     LegacyNativeSourceProc = proc(): cstring {.cdecl.}
     NativeModuleInitProc = proc(module: ThmModuleHandle): cint {.cdecl.}
@@ -52,8 +59,9 @@ proc canonicalPath*(path: string): string =
     absolute
 
 proc isNativeLibrary*(path: string): bool =
-    ## True when a resolved path is one of the supported shared-library formats.
-    splitFile(path).ext.toLowerAscii in [".so", ".dll", ".dylib"]
+    ## True when a resolved path is one of the supported shared-library formats
+    ## for the current platform.
+    splitFile(path).ext.toLowerAscii in [NativeLibrarySuffix]
 
 proc readNativeAbiVersion(handle: LibHandle, path: string): AbiStatus =
     ## ABI version negotiation. The module reports the ABI version it was
@@ -231,14 +239,7 @@ proc unloadAllNativeModules*() =
     for key in keys:
         unloadNativeModule(key)
 
-when defined(windows):
-    const NativeLibrarySuffix* = ".dll"
-elif defined(macosx):
-    const NativeLibrarySuffix* = ".dylib"
-else:
-    const NativeLibrarySuffix* = ".so"
-
-const NativeLibrarySuffixes* = [NativeLibrarySuffix, ".so", ".dll", ".dylib"]
+const NativeLibrarySuffixes* = [NativeLibrarySuffix]
 
 type
     ModuleLoader* = object

@@ -69,6 +69,8 @@ proc respondError(id: JsonNode, code: int, message: string) =
     send(%*{"jsonrpc": "2.0", "id": id,
             "error": {"code": code, "message": message}})
 
+const MaxMessageBytes* = 16 * 1024 * 1024
+
 proc readMessage(): Option[JsonNode] =
     var contentLength = -1
     var header: string
@@ -80,7 +82,10 @@ proc readMessage(): Option[JsonNode] =
                 contentLength = parseInt(header[separator + 1 .. ^1].strip)
             except ValueError:
                 contentLength = -1
-    if contentLength < 0:
+    if contentLength < 0 or contentLength > MaxMessageBytes:
+        if contentLength > MaxMessageBytes:
+            stderr.writeLine("thmlsp: Content-Length " & $contentLength &
+                             " exceeds the maximum of " & $MaxMessageBytes & " bytes")
         return none(JsonNode)
     var payload = newString(contentLength)
     var bytesRead = 0

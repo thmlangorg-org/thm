@@ -84,7 +84,10 @@ proc formatStackFrame*(frame: StackFrame): string =
     if frame.column > 0:
         result &= ", column " & $frame.column
     if frame.inBlock.len > 0:
-        result &= ", in " & "<" & frame.inBlock & ">"
+        if frame.inBlock.startsWith("<") and frame.inBlock.endsWith(">"):
+            result &= ", in " & frame.inBlock
+        else:
+            result &= ", in <" & frame.inBlock & ">"
     result &= "\n"
     if frame.source.len > 0:
         result &= "    " & frame.source & "\n    " & " ".repeat(frame.column - 1) & "^\n"

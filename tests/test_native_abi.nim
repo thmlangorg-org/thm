@@ -122,7 +122,7 @@ greeting = native_c.greet("Thm")
 out = [answer, greeting, ok_value, ok_error, ok_type_error, cls.VERSION]
 out
 """)
-                let result = runFile(main)[^1]
+                let result = runFile(main, allowNative = true)[^1]
                 check result.kind == vkList
                 check result.listValue[0].intValue == 42
                 check result.listValue[1].stringValue == "Hello, Thm"
@@ -155,7 +155,7 @@ THM_MODULE_INIT() {
             else:
                 let main = root / "main.thm"
                 writeFile(main, "import native_cpp\nnative_cpp.greet(\"C++\")\n")
-                check runFile(main)[^1].stringValue == "Hello, C++"
+                check runFile(main, allowNative = true)[^1].stringValue == "Hello, C++"
 
     test "incompatible ABI versions are rejected before initialization":
         when defined(linux):
@@ -178,9 +178,9 @@ THM_MODULE_INIT_V(99, 0) {
                 let main = root / "main.thm"
                 writeFile(main, "import bad_major\n")
                 expect CatchableError:
-                    discard runFile(main)
+                    discard runFile(main, allowNative = true)
                 try:
-                    discard runFile(main)
+                    discard runFile(main, allowNative = true)
                 except ThmError as error:
                     check "99.0" in error.detail
                     check "2.0" in error.detail
@@ -203,7 +203,7 @@ THM_MODULE_INIT_V(THM_ABI_VERSION, THM_ABI_MINOR + 5) {
                 let main = root / "main_newer.thm"
                 writeFile(main, "import newer_minor\n")
                 expect CatchableError:
-                    discard runFile(main)
+                    discard runFile(main, allowNative = true)
 
     test "legacy modules without version symbols use the legacy policy":
         when defined(linux):
@@ -226,7 +226,7 @@ __attribute__((visibility("default"))) int thm_module_init(thm_module *m) {
             else:
                 let main = root / "main.thm"
                 writeFile(main, "import legacy_abi\nlegacy_abi.version()\n")
-                check runFile(main)[^1].intValue == THM_ABI_VERSION
+                check runFile(main, allowNative = true)[^1].intValue == THM_ABI_VERSION
 
     test "missing entry point reports a clear error":
         when defined(linux):
@@ -242,7 +242,7 @@ __attribute__((visibility("default"))) int thm_module_init(thm_module *m) {
                 let main = root / "main.thm"
                 writeFile(main, "import no_entry\n")
                 expect CatchableError:
-                    discard runFile(main)
+                    discard runFile(main, allowNative = true)
 
     test "initialization failure is reported and does not leave a cached module":
         when defined(linux):
@@ -266,7 +266,7 @@ THM_MODULE_INIT() {
                 let main = root / "main.thm"
                 writeFile(main, "import init_fail\n")
                 expect CatchableError:
-                    discard runFile(main)
+                    discard runFile(main, allowNative = true)
                 check not isNativeModuleLoaded(library)
 
     test "exceptions never cross the C boundary and errors are per call":
@@ -339,7 +339,7 @@ try do {
 out = [caught, inner, clean, empty_error]
 out
 """)
-                let result = runFile(main)[^1]
+                let result = runFile(main, allowNative = true)[^1]
                 check result.listValue[0].stringValue == "boom"
                 check result.listValue[1].stringValue ==
                     "1:IndexError:list index out of range: 5"
@@ -401,7 +401,7 @@ try do {
 out = [got, receiver_ok, instance.describe(), extra_error]
 out
 """)
-                let result = runFile(main)[^1]
+                let result = runFile(main, allowNative = true)[^1]
                 check result.listValue[0].boolValue
                 check result.listValue[1].boolValue
                 check result.listValue[2].boolValue
@@ -485,7 +485,7 @@ inconsistent = mro_mod.make_inconsistent()
 out = [got, inconsistent]
 out
 """)
-                let result = runFile(main)[^1]
+                let result = runFile(main, allowNative = true)[^1]
                 check result.listValue[0].stringValue == "Left"
                 check "TypeError:" in result.listValue[1].stringValue
                 check "consistent method resolution order" in
@@ -593,7 +593,7 @@ out = [handle_mod.handle_checks(), handle_mod.containers(), handle_mod.binary(),
  handle_mod.exception_value(), handle_mod.leak_meter()]
 out
 """)
-                let result = runFile(main)[^1]
+                let result = runFile(main, allowNative = true)[^1]
                 check result.listValue[0].stringValue == "ok"
                 check result.listValue[1].stringValue == "v:1:5:-1:1:list"
                 check result.listValue[2].intValue == 4
@@ -627,7 +627,7 @@ import cache_mod as second
 out = [first.count(), second.count()]
 out
 """)
-                let result = runFile(main)[^1]
+                let result = runFile(main, allowNative = true)[^1]
                 check result.listValue[0].intValue == 1
                 check result.listValue[1].intValue == 1
 
@@ -637,7 +637,7 @@ out
                 createSymlink(library, aliasDir / "symlink_mod.so")
                 let main2 = aliasDir / "main.thm"
                 writeFile(main2, "import symlink_mod\nsymlink_mod.count()\n")
-                discard runFile(main2)
+                discard runFile(main2, allowNative = true)
                 let first = loadNativeModule(library, "cache_mod")
                 let second = loadNativeModule(aliasDir / "symlink_mod.so", "symlink_mod")
                 check first == second
@@ -674,7 +674,7 @@ THM_MODULE_INIT() {
             else:
                 let main = root / "main.thm"
                 writeFile(main, "import finalizer_mod\nfinalizer_mod.touch()\n")
-                check runFile(main)[^1].boolValue
+                check runFile(main, allowNative = true)[^1].boolValue
                 check fileExists(marker)
                 check readFile(marker) == "done"
 
@@ -711,7 +711,7 @@ out = [int_mod.roundtrip(0), int_mod.roundtrip(-9223372036854775807),
  int_mod.roundtrip(9223372036854775807), int_mod.make_int()]
 out
 """)
-                    let result = runFile(main)[^1]
+                    let result = runFile(main, allowNative = true)[^1]
                     check result.listValue[0].intValue == 0
                     check result.listValue[1].intValue == -9223372036854775807
                     check result.listValue[2].intValue == 9223372036854775807
@@ -729,7 +729,7 @@ try do {
 out = [ok, failed]
 out
 """)
-                    let result = runFile(main)[^1]
+                    let result = runFile(main, allowNative = true)[^1]
                     check result.listValue[0].intValue == 2147483647
                     check result.listValue[1].boolValue
 
@@ -837,7 +837,7 @@ THM_MODULE_INIT() {
             else:
                 let main = root / "main.thm"
                 writeFile(main, "import features_mod\nfeatures_mod.features()\n")
-                check runFile(main)[^1].boolValue
+                check runFile(main, allowNative = true)[^1].boolValue
 
     test "void APIs record invalid arguments instead of discarding them":
         when defined(linux):
@@ -871,7 +871,7 @@ THM_MODULE_INIT() {
             else:
                 let main = root / "main.thm"
                 writeFile(main, "import void_mod\nvoid_mod.probe()\n")
-                check runFile(main)[^1].stringValue == "1:ValueError"
+                check runFile(main, allowNative = true)[^1].stringValue == "1:ValueError"
 
     test "forged module handles are rejected by the host registry without dereference":
         when defined(linux):
@@ -1105,7 +1105,7 @@ instance = cls()
 out = [own_mod.roundtrip(9), own_mod.roundtrip("x"), instance.value()]
 out
 """)
-                let result = runFile(main)[^1]
+                let result = runFile(main, allowNative = true)[^1]
                 check result.listValue[0].intValue == 9
                 check result.listValue[1].intValue == -1
                 check result.listValue[2].intValue == -2
@@ -1139,7 +1139,7 @@ for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] do {
 }
 total
 """)
-                check runFile(main)[^1].intValue == 10
+                check runFile(main, allowNative = true)[^1].intValue == 10
 
     test "binary data: embedded NUL, empty, zero and oversized lengths":
         when defined(linux):
@@ -1185,7 +1185,7 @@ THM_MODULE_INIT() {
             else:
                 let main = root / "main.thm"
                 writeFile(main, "import binary_mod\nbinary_mod.probe()\n")
-                check runFile(main)[^1].stringValue == "1:1:0:OverflowError"
+                check runFile(main, allowNative = true)[^1].stringValue == "1:1:0:OverflowError"
 
     test "strings: empty, NULL and borrowed pointer lifetime":
         when defined(linux):
@@ -1281,7 +1281,7 @@ THM_MODULE_INIT() {
             else:
                 let main = root / "main.thm"
                 writeFile(main, "import thread_mod\nthread_mod.run_worker()\n")
-                let got = runFile(main)[^1].stringValue
+                let got = runFile(main, allowNative = true)[^1].stringValue
                 # Wrong-thread calls: unload returns THM_STATUS_ERROR (1), kind
                 # query rejects (ok=0), retain returns INVALID_ARGUMENT (2), no
                 # handle is created (0), and the main thread still sees int (2).
@@ -1316,7 +1316,7 @@ THM_MODULE_INIT() {
                 let builder = loadNativeModule(library, "class_unload_mod")
                 let main = root / "main.thm"
                 writeFile(main, "import class_unload_mod\nclass_unload_mod.make_class()\n")
-                discard runFile(main)
+                discard runFile(main, allowNative = true)
                 check builder.classes.len == 1
                 unloadNativeModule(library)
                 # The module's class handles were invalidated at unload.
@@ -1353,5 +1353,5 @@ try do {
 }
 caught
 """)
-                let got = runFile(main)[^1].stringValue
+                let got = runFile(main, allowNative = true)[^1].stringValue
                 check "C++ exception" in got

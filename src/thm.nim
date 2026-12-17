@@ -24,12 +24,14 @@ proc usage() =
     echo "Options:"
     echo "  -h, --help       Show this help"
     echo "  -I <path>        Add a module search path (repeatable)"
+    echo "  --allow-native   Allow importing native (.so/.dll/.dylib) modules"
     echo "  --version        Show version"
 
 when isMainModule:
     var path = ""
     var modulePaths: seq[string] = @[]
     var scriptArgs: seq[string] = @[]
+    var allowNative = false
     var index = 1
     var optionsDone = false
     while index <= paramCount():
@@ -43,6 +45,8 @@ when isMainModule:
                 quit(2)
             inc index
             modulePaths.add(paramStr(index))
+        elif not optionsDone and path.len == 0 and argument == "--allow-native":
+            allowNative = true
         elif not optionsDone and path.len == 0 and argument == "--version":
             echo "Thm version " & VERSION
             quit(0)
@@ -71,7 +75,8 @@ when isMainModule:
         quit(1)
 
     try:
-        var interpreter = newInterpreter(path, modulePaths, scriptArgs)
+        var interpreter = newInterpreter(path, modulePaths, scriptArgs,
+                                         allowNative = allowNative)
         discard interpreter.interpretSource(source, path)
         shutdownRuntime()
     except NoStackError as error:

@@ -18,6 +18,7 @@ import std/hashes
 import ../parser/ast
 import ../runtime/values
 import ../runtime/methods
+import ../runtime/errors
 
 type
     BuiltinFn* = proc(interpreter: RootRef, arguments: seq[Value],
@@ -41,6 +42,8 @@ type
         setAttributeOf*: proc(value: Value, name: string, newValue: Value)
         nextValue*: proc(value: Value): Value
         iterValue*: proc(value: Value): Value
+        ## raises a Thm exception (used to propagate errors out of iterator bodies)
+        raiseOf*: proc(exceptionName, message: string)
 
 var hooks*: BuiltinHooks
 
@@ -172,10 +175,10 @@ proc parseDecimalInt(text: string, base: int): int =
         if digit >= base:
             raise newException(ValueError, "invalid digit")
         if value < limit div base:
-            raise newException(ValueError, "integer literal is out of range")
+            raise newException(ValueError, "\0OverflowError\0integer literal is out of range")
         value *= base
         if value < limit + digit:
-            raise newException(ValueError, "integer literal is out of range")
+            raise newException(ValueError, "\0OverflowError\0integer literal is out of range")
         value -= digit
     if sign < 0: value else: -value
 
@@ -197,6 +200,8 @@ proc number(value: Value, name: string): float =
 
 proc register*(registry: var BuiltinRegistry, name: string, fn: BuiltinFn) =
     registry.functions[name] = fn
+
+const MaxRangeLength* = 100_000_000
 
 proc newBuiltinRegistry*(): BuiltinRegistry =
     result = BuiltinRegistry(functions: initTable[string, BuiltinFn]())
@@ -268,7 +273,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectNoKeywords("len", keywords)
         expectCount("len", arguments, 1, 1)
         case arguments[0].kind
-        of vkString: return intValue(arguments[0].stringValue.len)
+        of vkString: return intValue(runeCount(arguments[0].stringValue))
         of vkList: return intValue(arguments[0].listValue.len)
         of vkDict: return intValue(arguments[0].dictValue.len)
         of vkTuple: return intValue(arguments[0].tupleValue.len)
@@ -320,8 +325,19 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                 if base == 10:
                     return intValue(parseInt(text.replace("_", "")))
                 return intValue(parseDecimalInt(text.replace("_", ""), base))
-            except ValueError:
-                fail("ValueError", "invalid literal for int(): '" & text & "'")
+            except ValueError as error:
+                if error.msg.startsWith("\0OverflowError"):
+                    fail("OverflowError", "int() literal out of range: '" & text & "'")
+            # The literal is syntactically valid but does not fit in an int.
+            if text.len > 0 and (text[0] in {'+', '-'} or text[0].isDigit):
+                var allDigits = text.len > 0
+                for c in text:
+                    if c notin {'+', '-', '_'} and not c.isDigit:
+                        allDigits = false
+                        break
+                if allDigits:
+                    fail("OverflowError", "int() literal out of range: '" & text & "'")
+            fail("ValueError", "invalid literal for int(): '" & text & "'")
         else:
             fail("TypeError", "int() argument must be a string or a number, not '" &
                  typeName(arguments[0]) & "'")
@@ -401,12 +417,32 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         var digits = 0
         if arguments.len == 2:
             digits = asInt(arguments[1], "ndigits")
+        if arguments[0].kind == vkInt:
+            let whole = arguments[0].intValue
+            if digits >= 0:
+                return intValue(whole)
+            # ndigits below 0 rounds to a multiple of 10**(-digits), which
+            # is not representable for very large ranges.
+            if digits < -30 or abs(whole) < 10_000_000_000_000_000:
+                let value = float(whole)
+                let factor = pow(10.0, float(digits))
+                if factor == 0.0:
+                    return intValue(0)
+                let scaled = round(value * factor) / factor
+                if scaled >= float(high(int)) or scaled <= float(low(int)):
+                    return intValue(whole)
+                return intValue(int(scaled))
+            return intValue(0)
         let value = number(arguments[0], "round")
+        if value.isNaN or value == Inf or value == NegInf:
+            return floatValue(value)
+        if digits > 308:
+            return floatValue(value)
+        if digits < -308:
+            return floatValue(0.0)
         let factor = pow(10.0, float(digits))
         let scaled = round(if digits == 0: value else: value * factor) /
                      (if digits == 0: 1.0 else: factor)
-        if digits <= 0 and arguments[0].kind == vkInt:
-            return intValue(int(scaled))
         return floatValue(scaled))
 
     result.register("min", proc(api: RootRef, arguments: seq[Value],
@@ -576,6 +612,16 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                 step = asInt(arguments[2], "range() step")
         if step == 0:
             fail("ValueError", "range() arg 3 must not be zero")
+        # Refuse absurd sizes up front instead of exhausting memory.
+        var enormous = false
+        if step > 0 and start < stop:
+            enormous = uint64(stop) - uint64(start) > uint64(MaxRangeLength) * uint64(step)
+        elif step < 0 and start > stop:
+            let distance = uint64(start) - uint64(stop)
+            let magnitude = if step == low(int): uint64(high(int)) + 1'u64 else: uint64(-step)
+            enormous = distance > uint64(MaxRangeLength) * magnitude
+        if enormous:
+            fail("MemoryError", "range() result has too many items")
         var items: seq[Value] = @[]
         var current = start
         while (step > 0 and current < stop) or (step < 0 and current > stop):
@@ -632,10 +678,17 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectCount("next", arguments, 1, 2)
         try:
             return hooks.nextValue(arguments[0])
-        except CatchableError:
-            if arguments.len == 2:
-                return arguments[1]
-            fail("StopIteration", ""))
+        except ValueError as error:
+            # Only an exhausted iterator triggers the default; errors raised
+            # by the iterator's own body must propagate.
+            let parts = error.msg.split('\0', maxsplit = 1)
+            if parts.len == 2 and parts[0] == "StopIteration":
+                if arguments.len == 2:
+                    return arguments[1]
+                fail("StopIteration", "")
+            if parts.len == 2:
+                hooks.raiseOf(parts[0], parts[1])
+            raise)
 
     result.register("iter", proc(api: RootRef, arguments: seq[Value],
                                   keywords: seq[tuple[name: string, value: Value]]): Value =
@@ -650,9 +703,14 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         let name = asString(arguments[1], "getattr() name")
         try:
             return hooks.attributeOf(arguments[0], name)
-        except CatchableError:
-            if arguments.len == 3:
-                return arguments[2]
+        except ValueError as error:
+            let parts = error.msg.split('\0', maxsplit = 1)
+            if parts.len == 2 and parts[0] == "AttributeError":
+                if arguments.len == 3:
+                    return arguments[2]
+                hooks.raiseOf(parts[0], parts[1])
+            if parts.len == 2:
+                hooks.raiseOf(parts[0], parts[1])
             raise
     )
 
@@ -662,9 +720,15 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectCount("hasattr", arguments, 2, 2)
         try:
             discard hooks.attributeOf(arguments[0], asString(arguments[1], "hasattr() name"))
-            boolValue(true)
-        except CatchableError:
-            boolValue(false))
+            return boolValue(true)
+        except ValueError as error:
+            let parts = error.msg.split('\0', maxsplit = 1)
+            if parts.len == 2 and parts[0] == "AttributeError":
+                return boolValue(false)
+            elif parts.len == 2:
+                hooks.raiseOf(parts[0], parts[1])
+            else:
+                raise)
 
     result.register("setattr", proc(api: RootRef, arguments: seq[Value],
                                     keywords: seq[tuple[name: string, value: Value]]): Value =

@@ -185,17 +185,26 @@ type
         digitScript: DigitScript
         groupingDepth: int
 
+proc stripBom(text: string): string =
+    ## Editors on Windows commonly save UTF-8 files with a leading BOM
+    ## (EF BB BF); it is not part of the program text.
+    if text.len >= 3 and ord(text[0]) == 0xEF and ord(text[1]) == 0xBB and
+            ord(text[2]) == 0xBF:
+        return text[3 .. ^1]
+    text
+
 proc newLexer*(source, file: string): Lexer =
+    let text = stripBom(source.replace("\r", ""))
     var lines: seq[string] = @[]
     var current = ""
-    for c in source:
+    for c in text:
         if c == '\n':
             lines.add(current)
             current = ""
-        elif c != '\r':
+        else:
             current.add(c)
     lines.add(current)
-    Lexer(source: source.replace("\r", ""), file: file, line: 1, column: 1,
+    Lexer(source: text, file: file, line: 1, column: 1,
           pos: 0, tokens: @[], sourceLines: lines)
 
 proc sourceLine(self: Lexer, line: int): string =

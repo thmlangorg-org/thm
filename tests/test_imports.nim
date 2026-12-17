@@ -137,4 +137,11 @@ second.value + count
                 check execShellCmd(buildCommand) == 0
                 let main = root / "main.thm"
                 writeFile(main, "import native_demo\nnative_demo.answer()\n")
-                check runFile(main)[^1].intValue == 42
+                # Native modules are disabled unless explicitly allowed.
+                expect CatchableError:
+                    discard runFile(main)
+                check runFile(main, allowNative = true)[^1].intValue == 42
+
+    test "built-in fs module is not available":
+        expect CatchableError:
+            discard runSource("import fs\nfs.read_file(\"/etc/hostname\")\n")

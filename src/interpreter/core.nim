@@ -37,7 +37,7 @@ import ../semantic/validate as semantic
 export semantic
 export environment
 
-import ../modules/register
+
 
 
 var controlCRequested = false
@@ -58,6 +58,8 @@ type
         globals*: Environment
         environment*: Environment
         loader*: ModuleLoader
+        ## native (.so/.dll/.dylib) modules are only loaded with --allow-native
+        allowNative*: bool
         ## cache: absolute module path -> module value
         modules*: Table[string, Value]
         scriptArgs*: seq[string]
@@ -70,6 +72,9 @@ type
         sourceStack: seq[string]
         ## depth of the current function call (return outside a function)
         callDepth: int
+        ## recursive evaluation depth inside the AST walker (expressions,
+        ## operators, comparison hooks); guards against stack overflow
+        evalDepth: int
         currentException: Value
         installedBuiltins: seq[string]
         ## class whose body defines the method currently executing (for super)
@@ -96,6 +101,11 @@ type
         handlers: seq[TryHandler]
 
 var activeInterpreter: Interpreter
+
+const MaxSequenceLength* = 100_000_000
+## Maximum Thm call depth; layered on top of the Nim stack so that runaway
+## recursion raises a catchable RecursionError instead of overflowing the stack.
+const MaxCallDepth* = 250
 
 # ---- forward declarations ---------------------------------------------------
 
@@ -175,10 +185,17 @@ proc sourceOf(filePath: string): string =
         ""
 
 proc currentLocation(self: Interpreter, expr: Expr): SourceLocation =
-    var location = expr.sourceLoc
-    if location.file.len == 0:
-        location.file = self.filePath
-    location
+    ## `expr` may be nil (for example when an error is raised from generator or
+    ## builtin machinery that has no AST node); fall back to the current file
+    ## and the innermost recorded frame instead of dereferencing nil.
+    if expr != nil:
+        result = expr.sourceLoc
+    elif self.frames.len > 0:
+        let frame = self.frames[^1]
+        result = SourceLocation(file: frame.file, line: frame.line,
+                                column: frame.column)
+    if result.file.len == 0:
+        result.file = self.filePath
 
 proc frameFor(self: Interpreter, name: string,
         location: SourceLocation): StackFrame =
@@ -261,7 +278,8 @@ proc valueIsInstance*(self: Interpreter, value: Value, candidate: Value): bool
 proc assignAttribute*(self: Interpreter, objectValue: Value, name: string, newValue: Value, location: SourceLocation)
 
 proc newInterpreter*(filePath = "", moduleSearchPaths: openArray[string] = [],
-                     scriptArgs: openArray[string] = []): Interpreter =
+                     scriptArgs: openArray[string] = [],
+                     allowNative = false): Interpreter =
     var loader = newModuleLoader(@["."])
     if filePath.len > 0:
         loader.addSearchPath(parentDir(absolutePath(filePath)))
@@ -273,12 +291,14 @@ proc newInterpreter*(filePath = "", moduleSearchPaths: openArray[string] = [],
         globals: newEnvironment(),
         environment: nil,
         loader: loader,
+        allowNative: allowNative,
         modules: initTable[string, Value](),
         scriptArgs: @[],
         builtinModules: initTable[string, Value](),
         loading: @[],
         frames: @[],
         callDepth: 0,
+        evalDepth: 0,
         installedBuiltins: @[],
         currentClass: noneValue()
     )
@@ -308,11 +328,14 @@ proc installRuntimeHooks() =
             of vkTuple: result = value.tupleValue
             of vkSet: result = value.setValue
             of vkString:
-                for c in value.stringValue:
-                    result.add(stringValue($c))
+                for character in runeStrings(value.stringValue):
+                    result.add(stringValue(character))
             of vkDict:
                 for key in value.dictValue.keys:
-                    result.add(stringValue(originalKey(key)))
+                    if key in value.dictData.originals:
+                        result.add(value.dictData.originals[key])
+                    else:
+                        result.add(originalKeyValue(key))
             else:
                 fail("TypeError", "'" & typeName(value) & "' object is not iterable"),
         caseOf: proc(value: Value, candidate: Value): bool =
@@ -383,6 +406,8 @@ proc installRuntimeHooks() =
             if value.kind == vkGenerator:
                 return value
             fail("TypeError", "'" & typeName(value) & "' object is not iterable"),
+        raiseOf: proc(exceptionName, message: string) =
+            fail(exceptionName, message),
         setAttributeOf: proc(value: Value, name: string, newValue: Value) =
             case value.kind
             of vkInstance:
@@ -426,7 +451,10 @@ proc installBuiltins(self: Interpreter) =
                       ("ZeroDivisionError", "RuntimeError"),
                       ("ImportError", "Exception"), ("StopIteration", "Exception"),
                       ("SyntaxError", "Exception"), ("IndentationError", "SyntaxError"),
-                      ("KeyboardInterrupt", "Exception")
+                      ("KeyboardInterrupt", "Exception"), ("RecursionError", "RuntimeError"),
+                      ("MemoryError", "Exception"), ("OverflowError", "ArithmeticError"),
+                      ("ArithmeticError", "Exception"), ("OSError", "Exception"),
+                      ("IOError", "OSError"), ("FileNotFoundError", "OSError")
                       ]:
         let klass = ClassObj(name: classPair[0], bases: @[], isException: true,
                              parentException: classPair[1])
@@ -540,11 +568,14 @@ proc iterableItems*(self: Interpreter, value: Value,
     of vkTuple: result = value.tupleValue
     of vkSet: result = value.setValue
     of vkString:
-        for c in value.stringValue:
-            result.add(stringValue($c))
+        for character in runeStrings(value.stringValue):
+            result.add(stringValue(character))
     of vkDict:
         for key in value.dictValue.keys:
-            result.add(stringValue(originalKey(key)))
+            if key in value.dictData.originals:
+                result.add(value.dictData.originals[key])
+            else:
+                result.add(originalKeyValue(key))
     of vkGenerator:
         ## collect lazily, one resume at a time, until exhaustion
         while true:
@@ -611,9 +642,23 @@ proc execStmtCps(self: Interpreter, state: GenState, stmt: Expr,
                  k: GeneratorCont): Value
 proc execBlockCps(self: Interpreter, state: GenState, statements: seq[Expr],
                   start: int, k: GeneratorCont): Value
+proc enterEval(self: Interpreter, location: SourceLocation) =
+    ## Counts nested operator/comparison evaluations (which can re-enter the
+    ## interpreter through `__eq__`/`__lt__` hooks) so that pathological
+    ## nesting raises RecursionError instead of overflowing the native stack.
+    inc self.evalDepth
+    if self.evalDepth > MaxCallDepth * 4:
+        dec self.evalDepth
+        self.normalizeError("RecursionError", "maximum recursion depth exceeded", location)
+
+proc leaveEval(self: Interpreter) =
+    if self.evalDepth > 0: dec self.evalDepth
+
 proc evaluateComparison(self: Interpreter, operatorKind: TokenKind,
                         leftValue, rightValue: Value,
                         location: SourceLocation): bool =
+    self.enterEval(location)
+    defer: self.leaveEval()
     case operatorKind
     of EqEq:
         if leftValue.kind == vkInstance or rightValue.kind == vkInstance:
@@ -719,21 +764,34 @@ proc evaluateComparison(self: Interpreter, operatorKind: TokenKind,
 
 # ---- binary arithmetic ------------------------------------------------------
 
+
+proc checkedRepeatCount(self: Interpreter, unitLength, count: int,
+                        location: SourceLocation): int =
+    ## Guard against overflow and absurd allocation sizes for `x * n`.
+    if count <= 0 or unitLength <= 0: return 0
+    if count > MaxSequenceLength or unitLength > MaxSequenceLength div count:
+        self.normalizeError("MemoryError",
+            "repeated sequence would be too large", location)
+    count
+
 proc repeatSequence(self: Interpreter, sequence, times: Value,
                     location: SourceLocation): Value =
     var count = times.intValue
     if count < 0: count = 0
     case sequence.kind
     of vkString:
-        stringValue(sequence.stringValue.repeat(count))
+        let safeCount = self.checkedRepeatCount(sequence.stringValue.len, count, location)
+        stringValue(sequence.stringValue.repeat(safeCount))
     of vkList:
+        let safeCount = self.checkedRepeatCount(sequence.listValue.len, count, location)
         var items: seq[Value] = @[]
-        for ignored in 0 ..< count:
+        for ignored in 0 ..< safeCount:
             items.add(sequence.listValue)
         listValue(items)
     of vkTuple:
+        let safeCount = self.checkedRepeatCount(sequence.tupleValue.len, count, location)
         var items: seq[Value] = @[]
-        for ignored in 0 ..< count:
+        for ignored in 0 ..< safeCount:
             items.add(sequence.tupleValue)
         tupleValue(items)
     else:
@@ -741,6 +799,8 @@ proc repeatSequence(self: Interpreter, sequence, times: Value,
 
 proc evalBinary(self: Interpreter, operatorKind: TokenKind, leftValue,
                 rightValue: Value, location: SourceLocation): Value =
+    self.enterEval(location)
+    defer: self.leaveEval()
     if isNumber(leftValue) and isNumber(rightValue):
         let bothInt = leftValue.kind == vkInt and rightValue.kind == vkInt
         case operatorKind
@@ -898,47 +958,126 @@ proc evalBinary(self: Interpreter, operatorKind: TokenKind, leftValue,
 # ---- equality and comparisons -----------------------------------------------
 proc splitTypeUnion(annotation: string): seq[string] =
     ## Splits a type annotation into union alternatives, ignoring `|` that is
-    ## nested inside brackets or (possibly multi-item) parentheses.
+    ## nested inside brackets, braces, parentheses or quoted literals.
     ## `list[int | str]` is one alternative; `dict[str, int] | none` is two.
     let text = annotation.strip()
     result = @[]
     if text.len == 0:
         return
     var depth = 0
+    var inString = false
+    var escaped = false
     var start = 0
     var index = 0
     while index < text.len:
-        case text[index]
-        of '[', '(': inc depth
-        of ']', ')': dec depth
-        of '|':
-            if depth == 0:
-                result.add(text[start ..< index].strip())
-                start = index + 1
-        else: discard
+        let ch = text[index]
+        if inString:
+            if escaped: escaped = false
+            elif ch == '\\': escaped = true
+            elif ch == '"': inString = false
+        else:
+            case ch
+            of '"': inString = true
+            of '[', '(', '{': inc depth
+            of ']', ')', '}': dec depth
+            of '|':
+                if depth == 0:
+                    result.add(text[start ..< index].strip())
+                    start = index + 1
+            else: discard
         inc index
     result.add(text[start .. ^1].strip())
 
+proc splitTypeTopLevel(text: string, delimiter: char): seq[string] =
+    ## Splits on `delimiter` only at nesting depth 0 and outside string literals.
+    result = @[]
+    var depth = 0
+    var inString = false
+    var escaped = false
+    var start = 0
+    for index, ch in text:
+        if inString:
+            if escaped: escaped = false
+            elif ch == '\\': escaped = true
+            elif ch == '"': inString = false
+        else:
+            case ch
+            of '"': inString = true
+            of '[', '(', '{': inc depth
+            of ']', ')', '}': dec depth
+            else:
+                if ch == delimiter and depth == 0:
+                    result.add(text[start ..< index].strip())
+                    start = index + 1
+    result.add(text[start .. ^1].strip())
+
+proc unescapeTypeString(text: string): string =
+    ## Decodes the canonical quoted form produced by the parser
+    ## (`"red\n"`) back to the raw string value.
+    var index = 1
+    while index < text.len - 1:
+        let ch = text[index]
+        if ch == '\\' and index + 1 < text.len - 1:
+            inc index
+            case text[index]
+            of 'n': result.add('\n')
+            of 't': result.add('\t')
+            of 'r': result.add('\r')
+            of '\\': result.add('\\')
+            of '"': result.add('"')
+            else: result.add(text[index])
+        else:
+            result.add(ch)
+        inc index
+
+proc typeLiteralValue(text: string): tuple[ok: bool, value: Value] =
+    ## Converts one literal member of a type expression (quoted string, int,
+    ## float, bool, none) into a runtime value.
+    let atom = text.strip()
+    if atom.len >= 2 and atom[0] == '"' and atom[^1] == '"':
+        return (true, stringValue(unescapeTypeString(atom)))
+    case atom
+    of "true": return (true, boolValue(true))
+    of "false": return (true, boolValue(false))
+    of "none": return (true, noneValue())
+    else: discard
+    try:
+        if '.' in atom or 'e' in atom or 'E' in atom:
+            return (true, floatValue(parseFloat(atom)))
+        return (true, intValue(parseInt(atom)))
+    except CatchableError:
+        return (false, noneValue())
+
+proc isLiteralTypeText(text: string): bool =
+    let atom = text.strip()
+    if atom.len == 0: return false
+    if atom[0] == '"' and atom[^1] == '"' and atom.len >= 2: return true
+    if atom in ["true", "false", "none"]: return true
+    var digits = atom
+    if digits.len > 0 and digits[0] == '-': digits = digits[1 .. ^1]
+    if digits.len == 0: return false
+    var hasDigit = false
+    for ch in digits:
+        if ch.isDigit: hasDigit = true
+        elif ch notin {'.', 'e', 'E', '+', '-'}: return false
+    hasDigit
+
 proc genericTypeParts(annotation: string): tuple[name: string, arguments: seq[string]] =
     let text = annotation.strip()
-    let opening = text.find('[')
+    if text.len == 0 or text[0] in {'{', '[', '"'} or text.startsWith("func("):
+        return (text, @[])
+    var opening = -1
+    for index, ch in text:
+        if ch == '[':
+            opening = index
+            break
+        if ch in {'(', '{', '"'}:
+            return (text, @[])
     if opening < 0 or not text.endsWith("]"):
         return (text, @[])
     result.name = text[0 ..< opening].strip()
     let contents = text[opening + 1 ..< text.len - 1]
-    var depth = 0
-    var start = 0
-    for index, character in contents:
-        case character
-        of '[': inc depth
-        of ']': dec depth
-        of ',':
-            if depth == 0:
-                result.arguments.add(contents[start ..< index].strip())
-                start = index + 1
-        else: discard
-    if start < contents.len:
-        result.arguments.add(contents[start .. ^1].strip())
+    result.arguments = splitTypeTopLevel(contents, ',')
 
 proc typeMatches(self: Interpreter, value: Value, expected: string,
                  classValue: Value, typeVariables: seq[string],
@@ -952,6 +1091,59 @@ proc typeMatches(self: Interpreter, value: Value, expected: string,
                                 aliasesSeen):
                 return true
         return false
+    let text = expected.strip()
+    if text.len == 0:
+        return true
+    ## --- extended typedef forms -------------------------------------------
+    if isLiteralTypeText(text):
+        let literal = typeLiteralValue(text)
+        if literal.ok:
+            return valuesEqual(value, literal.value)
+    if text[0] == '[' and text[^1] == ']':
+        ## Literal list type, e.g. `typedef ls = ["sobuj", "masum"]`:
+        ## a list value must equal the literal list element-wise; any other
+        ## value must equal one of the listed elements (enum style).
+        let items = splitTypeTopLevel(text[1 ..< text.len - 1], ',')
+        var literals: seq[Value] = @[]
+        for itemText in items:
+            let literal = typeLiteralValue(itemText)
+            if not literal.ok: return false
+            literals.add(literal.value)
+        if value.kind == vkList:
+            ## List value: every element must be one of the listed values.
+            for element in value.listValue:
+                var matched = false
+                for candidate in literals:
+                    if valuesEqual(element, candidate): matched = true
+                if not matched: return false
+            return true
+        ## Scalar value: must equal one of the listed values.
+        for candidate in literals:
+            if valuesEqual(value, candidate): return true
+        return false
+    if text[0] == '{' and text[^1] == '}':
+        ## Object type, e.g. `{name:str, age:int}`: a dict with the listed
+        ## keys whose values match the listed field types.
+        if value.kind != vkDict: return false
+        let fields = splitTypeTopLevel(text[1 ..< text.len - 1], ',')
+        for fieldText in fields:
+            let colon = fieldText.find(':')
+            if colon <= 0: return false
+            var keyName = fieldText[0 ..< colon].strip()
+            if keyName.len >= 2 and keyName[0] == '"' and keyName[^1] == '"':
+                keyName = unescapeTypeString(keyName)
+            let fieldType = fieldText[colon + 1 .. ^1].strip()
+            let key = stringValue(keyName)
+            let found = dictLookup(value, key)
+            if not found.found: return false
+            if not self.typeMatches(found.value, fieldType, noneValue(),
+                                    typeVariables, aliasesSeen):
+                return false
+        return true
+    if text.startsWith("func("):
+        ## Function type: any callable passes; the signature text is
+        ## informational.
+        return value.kind in {vkFunction, vkNative, vkBoundMethod, vkClass}
     let parsed = genericTypeParts(expected)
     let name = parsed.name
     if name in typeVariables:
@@ -1209,6 +1401,9 @@ proc executeFunction(self: Interpreter, function: FunctionObj, arguments: seq[Va
         ## A generator function does not run its body: it returns a suspended
         ## generator object. The body executes lazily, one resume at a time.
         return self.newGenerator(function, callEnvironment)
+    if self.callDepth >= MaxCallDepth:
+        self.normalizeError("RecursionError", "maximum recursion depth exceeded",
+                            location)
     let savedEnvironment = self.environment
     let savedFunction = self.currentFunction
     let savedClass = self.currentClass
@@ -1739,8 +1934,9 @@ proc evaluateIndex(self: Interpreter, expr: IndexExpr, objectValue: Value,
         result = objectValue.tupleValue[normalizedIndex(indexValue.intValue,
                                                         objectValue.tupleValue.len, "tuple")]
     of vkString:
-        let index = normalizedIndex(indexValue.intValue, objectValue.stringValue.len, "string")
-        result = stringValue($objectValue.stringValue[index])
+        let characters = runeStrings(objectValue.stringValue)
+        let index = normalizedIndex(indexValue.intValue, characters.len, "string")
+        result = stringValue(characters[index])
     else:
         self.normalizeError("TypeError", "'" & typeName(objectValue) &
                             "' object is not subscriptable", location)
@@ -1749,7 +1945,10 @@ method visitIndexExpr*(self: Interpreter, expr: IndexExpr): Value =
     let objectValue = expr.objectExpr.accept(self)
     let location = self.currentLocation(expr)
     let indexValue = expr.index.accept(self)
-    self.evaluateIndex(expr, objectValue, indexValue, location)
+    try:
+        self.evaluateIndex(expr, objectValue, indexValue, location)
+    except ValueError as error:
+        self.rethrow(error, location)
 
 proc sliceBounds(self: Interpreter, length: int, startExpr, stopExpr, stepExpr: Expr,
                  location: SourceLocation): tuple[start, stop, step: int] =
@@ -1768,13 +1967,17 @@ proc sliceBounds(self: Interpreter, length: int, startExpr, stopExpr, stepExpr: 
         if value.kind != vkInt:
             self.normalizeError("TypeError", "slice indices must be integers", location)
         start = value.intValue
-        if start < 0: start += length
+        if start < 0:
+            if start < -length: start = 0
+            else: start += length
     if stopExpr != nil:
         let value = stopExpr.accept(self)
         if value.kind != vkInt:
             self.normalizeError("TypeError", "slice indices must be integers", location)
         stop = value.intValue
-        if stop < 0: stop += length
+        if stop < 0:
+            if stop < -length: stop = -1
+            else: stop += length
     (start, stop, step)
 
 proc evaluateSlice(self: Interpreter, expr: SliceExpr, objectValue: Value,
@@ -1784,18 +1987,23 @@ proc evaluateSlice(self: Interpreter, expr: SliceExpr, objectValue: Value,
         let length =
             if objectValue.kind == vkList: objectValue.listValue.len
             elif objectValue.kind == vkTuple: objectValue.tupleValue.len
-            else: objectValue.stringValue.len
+            else: runeCount(objectValue.stringValue)
         let bounds = self.sliceBounds(length, expr.start, expr.stop, expr.step, location)
         if objectValue.kind == vkString:
+            if bounds.step == 1:
+                let start = clamp(bounds.start, 0, length)
+                let stop = clamp(bounds.stop, 0, length)
+                return stringValue(runeSlice(objectValue.stringValue, start, stop))
+            let characters = runeStrings(objectValue.stringValue)
             var text = ""
             var index = bounds.start
             if bounds.step > 0:
                 while index < min(bounds.stop, length):
-                    text.add(objectValue.stringValue[index])
+                    text.add(characters[index])
                     index += bounds.step
             else:
                 while index > bounds.stop and index >= 0 and index < length:
-                    text.add(objectValue.stringValue[index])
+                    text.add(characters[index])
                     index += bounds.step
             return stringValue(text)
         let source = if objectValue.kind == vkList: objectValue.listValue
@@ -2015,6 +2223,8 @@ method visitBinaryExpr*(self: Interpreter, expr: BinaryExpr): Value =
 
 proc evalUnary(self: Interpreter, operatorKind: TokenKind, operand: Value,
                location: SourceLocation): Value =
+    self.enterEval(location)
+    defer: self.leaveEval()
     case operatorKind
     of Add:
         if not isNumber(operand):
@@ -3045,16 +3255,23 @@ proc nextGenerator*(self: Interpreter, generator: Value,
     if state.running:
         self.normalizeError("ValueError", "generator already executing",
                             self.currentLocation(nil))
+    if self.callDepth >= MaxCallDepth:
+        self.normalizeError("RecursionError", "maximum recursion depth exceeded",
+                            self.currentLocation(nil))
     state.running = true
     let savedEnvironment = self.environment
     let savedFunction = self.currentFunction
     let savedClass = self.currentClass
     let savedCallDepth = self.callDepth
+    let savedFrames = self.frames.len
     self.environment = state.environment
     self.currentFunction = state.function
     self.currentClass = noneValue()
     if state.function.isMethod and state.function.ownerClass.kind == vkClass:
         self.currentClass = state.function.ownerClass
+    if self.frames.len == 0 or self.frames[^1].inBlock != "<" & state.function.name & ">":
+        self.frames.add(self.frameFor("<" & state.function.name & ">",
+                                      state.function.source))
     inc self.callDepth
     var produced: tuple[hasValue: bool, value: Value] = (false, noneValue())
     var pendingError: ref CatchableError = nil
@@ -3086,6 +3303,8 @@ proc nextGenerator*(self: Interpreter, generator: Value,
             pendingError = wrapped
     finally:
         self.callDepth = savedCallDepth
+        if self.frames.len > savedFrames:
+            self.frames.setLen(savedFrames)
         self.environment = savedEnvironment
         self.currentFunction = savedFunction
         self.currentClass = savedClass
@@ -3155,6 +3374,11 @@ proc callGeneratorMethod(self: Interpreter, receiver: Value, name: string,
                     try:
                         discard self.execBlockCps(state, handler.finallyBody, 0,
                                                   proc(_: Value): Value = noneValue())
+                    except YieldSignal:
+                        # A generator that yields while being closed violates
+                        # the close protocol (Python raises RuntimeError).
+                        self.normalizeError("RuntimeError",
+                                            "generator ignored GeneratorExit", location)
                     finally:
                         self.environment = savedEnvironment
         return noneValue()
@@ -3458,6 +3682,9 @@ proc loadModule(self: Interpreter, path: string, moduleName: string,
     var builder: ThmModuleBuilder = nil
     var source: string
     if native:
+        if not self.allowNative:
+            self.normalizeError("ImportError", "native module '" & moduleName &
+                "' requires --allow-native", location)
         let globals = self.globals
         let lookup = proc(name: string): Value =
             let found = globals.lookup(name)

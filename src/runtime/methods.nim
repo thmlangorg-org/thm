@@ -35,18 +35,22 @@ proc asString*(value: Value, context: string): string =
 proc copyValue*(value: Value): Value =
     ## Shallow copy of a mutable container; immutable values are returned as is.
     case value.kind
-    of vkList: listValue(value.listValue)
+    of vkList: return listValue(value.listValue)
     of vkDict:
         var copy = initOrderedTable[string, Value]()
         for key, item in value.dictValue:
             copy[key] = item
-        dictValue(copy)
-    of vkSet: setValue(value.setValue)
-    else: value
+        result = dictValue(copy)
+        return result
+    of vkSet: return setValue(value.setValue)
+    else: return value
 
 proc normalizedIndex*(index: int, length: int, context: string): int =
     var position = index
     if position < 0:
+        # check before adding so that low(int) - length cannot overflow
+        if position < -length:
+            fail("IndexError", context & " index out of range")
         position = length + position
     if position < 0 or position >= length:
         fail("IndexError", context & " index out of range")
@@ -87,6 +91,11 @@ proc compareValues(a, b: Value): int =
         if left < right: return -1
         if left > right: return 1
         return 0
+    if a.kind != b.kind:
+        # Match `<`: values of incomparable types are an error, not an
+        # arbitrary type-based ordering.
+        fail("TypeError", "'<' not supported between instances of '" &
+             typeName(a) & "' and '" & typeName(b) & "'")
     let comparison = cmp(sortKey(a), sortKey(b))
     comparison
 
@@ -116,7 +125,7 @@ proc uniqueValues*(items: seq[Value]): seq[Value] =
 proc originalKeyValue(receiver: Value, key: string): Value =
     if key in receiver.dictData.originals:
         return receiver.dictData.originals[key]
-    stringValue(originalKey(key))
+    originalKeyValue(key)
 
 proc listMethod*(receiver: var Value, name: string,
                  arguments: seq[Value]): Value =
@@ -135,8 +144,8 @@ proc listMethod*(receiver: var Value, name: string,
         of vkTuple: extra = arguments[0].tupleValue
         of vkSet: extra = arguments[0].setValue
         of vkString:
-            for c in arguments[0].stringValue:
-                extra.add(stringValue($c))
+            for character in runeStrings(arguments[0].stringValue):
+                extra.add(stringValue(character))
         of vkDict:
             for key in arguments[0].dictValue.keys:
                 extra.add(originalKeyValue(arguments[0], key))
@@ -283,7 +292,9 @@ proc dictMethod*(receiver: var Value, name: string,
         if found.found:
             return found.value
         let defaultValue = if arguments.len == 2: arguments[1] else: noneValue()
-        receiver.dictValue[hashKey(key)] = defaultValue
+        let encoded = hashKey(key)
+        receiver.dictValue[encoded] = defaultValue
+        receiver.dictData.originals[encoded] = key
         return defaultValue
     of "update":
         if arguments.len != 1:
@@ -292,6 +303,8 @@ proc dictMethod*(receiver: var Value, name: string,
             fail("TypeError", "update() argument must be a dict")
         for key, item in arguments[0].dictValue:
             receiver.dictValue[key] = item
+            if key in arguments[0].dictData.originals:
+                receiver.dictData.originals[key] = arguments[0].dictData.originals[key]
         return noneValue()
     of "pop":
         if arguments.len notin 1 .. 2:
@@ -304,9 +317,11 @@ proc dictMethod*(receiver: var Value, name: string,
         let encoded = hashKey(arguments[0])
         result = receiver.dictValue[encoded]
         receiver.dictValue.del(encoded)
+        receiver.dictData.originals.del(encoded)
     of "clear":
         if arguments.len != 0: fail("TypeError", "clear() takes no arguments")
         receiver.dictValue.clear()
+        receiver.dictData.originals.clear()
         return noneValue()
     of "copy":
         if arguments.len != 0: fail("TypeError", "copy() takes no arguments")
@@ -316,9 +331,22 @@ proc dictMethod*(receiver: var Value, name: string,
 
 # ---- string ------------------------------------------------------------------
 
-proc toCharSet(characters: string): set[char] =
-    for c in characters:
-        result.incl(c)
+proc stripRunes(text: string, leading, trailing: bool,
+                chars: seq[string] = @[]): string =
+    ## Strips characters (code points) from the ends of `text`. When `chars`
+    ## is empty, Unicode whitespace is stripped.
+    let characters = runeStrings(text)
+    proc strippable(c: string): bool =
+        if chars.len == 0: return c.strip().len == 0
+        c in chars
+    var first = 0
+    var last = characters.len - 1
+    if leading:
+        while first <= last and strippable(characters[first]): inc first
+    if trailing:
+        while last >= first and strippable(characters[last]): dec last
+    if first > last: return ""
+    characters[first .. last].join("")
 
 proc stringMethod*(receiver: var Value, name: string,
                    arguments: seq[Value]): Value =
@@ -333,21 +361,21 @@ proc stringMethod*(receiver: var Value, name: string,
     of "strip":
         if arguments.len > 1: fail("TypeError", "strip() takes at most one argument")
         if arguments.len == 0:
-            return stringValue(text.strip())
-        let characters = toCharSet(asString(arguments[0], "strip() characters"))
-        return stringValue(text.strip(chars = characters))
+            return stringValue(stripRunes(text, true, true))
+        let characters = runeStrings(asString(arguments[0], "strip() characters"))
+        return stringValue(stripRunes(text, true, true, characters))
     of "lstrip":
         if arguments.len > 1: fail("TypeError", "lstrip() takes at most one argument")
         if arguments.len == 0:
-            return stringValue(text.strip(leading = true, trailing = false))
-        return stringValue(text.strip(leading = true, trailing = false,
-                                      chars = toCharSet(asString(arguments[0], "lstrip() characters"))))
+            return stringValue(stripRunes(text, true, false))
+        return stringValue(stripRunes(text, true, false,
+            runeStrings(asString(arguments[0], "lstrip() characters"))))
     of "rstrip":
         if arguments.len > 1: fail("TypeError", "rstrip() takes at most one argument")
         if arguments.len == 0:
-            return stringValue(text.strip(leading = false, trailing = true))
-        return stringValue(text.strip(leading = false, trailing = true,
-                                      chars = toCharSet(asString(arguments[0], "rstrip() characters"))))
+            return stringValue(stripRunes(text, false, true))
+        return stringValue(stripRunes(text, false, true,
+            runeStrings(asString(arguments[0], "rstrip() characters"))))
     of "replace":
         if arguments.len notin 2 .. 3:
             fail("TypeError", "replace() takes two or three arguments")
@@ -409,12 +437,18 @@ proc stringMethod*(receiver: var Value, name: string,
             fail("TypeError", "find() takes one or two arguments")
         let needle = asString(arguments[0], "find() argument")
         var start = 0
+        let total = runeCount(text)
         if arguments.len == 2:
             start = asInt(arguments[1], "find() start")
-            if start < 0: start = max(0, text.len + start)
-        if start > text.len:
+            if start < 0: start = max(0, total + start)
+        if start > total:
             return intValue(-1)
-        return intValue(text.find(needle, start))
+        let offsets = runeStartBytes(text)
+        let byteStart = offsets[start]
+        let found = text.find(needle, byteStart)
+        if found < 0:
+            return intValue(-1)
+        return intValue(byteToRuneIndex(text, found))
     of "startswith":
         if arguments.len != 1: fail("TypeError", "startswith() takes exactly one argument")
         return boolValue(text.startsWith(asString(arguments[0], "startswith() argument")))

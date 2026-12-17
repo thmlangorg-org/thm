@@ -334,10 +334,22 @@ proc annotationType(text: string): TypeRef =
 
     proc splitTop(expression: string, delimiter: char): seq[string] =
         var depth = 0
+        var inString = false
+        var escaped = false
         var current = ""
         for ch in expression:
-            if ch in {'[', '('}: inc depth
-            elif ch in {']', ')'}: dec depth
+            if inString:
+                current.add(ch)
+                if escaped: escaped = false
+                elif ch == '\\': escaped = true
+                elif ch == '"': inString = false
+                continue
+            if ch == '"':
+                inString = true
+                current.add(ch)
+                continue
+            if ch in {'[', '(', '{'}: inc depth
+            elif ch in {']', ')', '}'}: dec depth
             if ch == delimiter and depth == 0:
                 result.add(current)
                 current = ""
@@ -353,6 +365,30 @@ proc annotationType(text: string): TypeRef =
     let atom = source.strip
     if atom.len >= 2 and atom[0] == '(' and atom[^1] == ')':
         return annotationType(atom[1 .. ^2])
+    if atom.len >= 2 and atom[0] == '{' and atom[^1] == '}':
+        ## Object type `{name:str, age:int}`: described as a typed dict.
+        var result = dictType(strType(), unknownType())
+        for field in splitTop(atom[1 .. ^2], ','):
+            let colon = field.find(':')
+            if colon <= 0: continue
+            var fieldName = field[0 ..< colon].strip()
+            if fieldName.len >= 2 and fieldName[0] == '"' and fieldName[^1] == '"':
+                fieldName = fieldName[1 .. ^2]
+            result.keys.add(fieldName)
+            result.keyTypes.add(strType())
+            result.valueTypes.add(annotationType(field[colon + 1 .. ^1]))
+        if result.keys.len > 0:
+            return result
+        return TypeRef(kind: tkDict)
+    if atom.len >= 2 and atom[0] == '[' and atom[^1] == ']':
+        ## Literal list type `["a", "b"]`: a list of the listed values.
+        return TypeRef(kind: tkList, elementType: unknownType())
+    if atom.startsWith("func("):
+        return TypeRef(kind: tkFunction)
+    if atom.len >= 2 and atom[0] == '"' and atom[^1] == '"':
+        return strType()
+    if atom in ["true", "false"]:
+        return boolType()
     let bracket = atom.find('[')
     if bracket > 0 and atom[^1] == ']':
         let base = atom[0 ..< bracket].strip

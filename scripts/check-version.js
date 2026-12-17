@@ -14,8 +14,9 @@ for (const [path, expected] of files) {
     throw new Error(`${path} does not match release version ${version}`);
   }
 }
-const extension = JSON.parse(fs.readFileSync("vscode/package.json", "utf8"));
-const lock = JSON.parse(fs.readFileSync("vscode/package-lock.json", "utf8"));
+const extensionDir = fs.existsSync("vscode/package.json") ? "vscode" : "vscode-thm";
+const extension = JSON.parse(fs.readFileSync(`${extensionDir}/package.json`, "utf8"));
+const lock = JSON.parse(fs.readFileSync(`${extensionDir}/package-lock.json`, "utf8"));
 if (extension.version !== version || lock.version !== version ||
     lock.packages[""].version !== version) {
   throw new Error(`VS Code package metadata does not match ${version}`);

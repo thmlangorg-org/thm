@@ -28,11 +28,13 @@ proc shutdownRuntime*() =
     moduleLoader.unloadAllNativeModules()
 
 proc runFile*(path: string, modulePaths: openArray[string] = [],
-              scriptArgs: openArray[string] = []): seq[Value] =
+              scriptArgs: openArray[string] = [],
+              allowNative = false): seq[Value] =
     ## Runs a `.thm` file and returns the value of each top-level statement.
     ## Parse -> semantic validation (with source text) -> execute.
     let source = readFile(path)
-    var interpreter = newInterpreter(path, modulePaths, scriptArgs)
+    var interpreter = newInterpreter(path, modulePaths, scriptArgs,
+                                     allowNative = allowNative)
     var lexer = newLexer(source, path)
     var parser = newParser(lexer.tokenize(), path)
     let programs = parser.parse()
@@ -42,11 +44,13 @@ proc runFile*(path: string, modulePaths: openArray[string] = [],
 
 proc runSource*(source: string, filePath = "<string>",
                modulePaths: openArray[string] = [],
-               scriptArgs: openArray[string] = []): seq[Value] =
+               scriptArgs: openArray[string] = [],
+               allowNative = false): seq[Value] =
     ## Runs source text with a fresh interpreter (used by tests/examples).
     ## Uses the same parse -> semantic validation -> execute pipeline as
     ## `runFile` so both public entry points reject the same invalid programs.
-    var interpreter = newInterpreter(filePath, modulePaths, scriptArgs)
+    var interpreter = newInterpreter(filePath, modulePaths, scriptArgs,
+                                     allowNative = allowNative)
     var lexer = newLexer(source, filePath)
     var parser = newParser(lexer.tokenize(), filePath)
     let programs = parser.parse()

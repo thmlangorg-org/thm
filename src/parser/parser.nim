@@ -44,6 +44,9 @@ type
         lines: seq[string]
         recovering: bool
         diagnostics: seq[NoStackError]
+        expressionDepth: int
+
+const MaxExpressionDepth* = 100
 
 proc skipSeparators(self: var Parser)
 proc synchronize(self: var Parser, inBlock: bool)
@@ -117,6 +120,18 @@ proc tokenSource(self: Parser, token: Token): string =
 proc raiseError*(self: Parser, msg: string, token: Token) =
     raise newSyntaxError(self.filePath, msg, token.line, token.column,
                          self.tokenSource(token))
+
+proc enterExpression(self: var Parser) =
+    ## Guards the recursive-descent expression parser against deeply nested
+    ## input such as thousands of parentheses or unary operators.
+    inc self.expressionDepth
+    if self.expressionDepth > MaxExpressionDepth:
+        dec self.expressionDepth
+        raise newSyntaxError(self.filePath,
+            "expression nesting is too deep (maximum " & $MaxExpressionDepth & ")",
+            self.tok.line, self.tok.column, self.tokenSource(self.tok))
+proc leaveExpression(self: var Parser) =
+    if self.expressionDepth > 0: dec self.expressionDepth
 
 proc raiseErrorWithCurrentToken(self: Parser, msg: string) =
     self.raiseError(msg, self.tok)
@@ -559,6 +574,32 @@ proc parseDecorators(self: var Parser): seq[Expr] =
 
 # ---- functions and classes --------------------------------------------------
 
+proc escapeLiteral(text: string): string =
+    ## Canonical quoted form of a string literal used inside a type expression.
+    result = "\""
+    for c in text:
+        case c
+        of '\n': result.add("\\n")
+        of '\t': result.add("\\t")
+        of '\r': result.add("\\r")
+        of '\\': result.add("\\\\")
+        of '"': result.add("\\\"")
+        else: result.add(c)
+    result.add('"')
+
+proc skipBalancedBraces(self: var Parser) =
+    ## Skips a `{ ... }` block (nested braces included) without parsing it.
+    if self.tok.kind != TokenKind.LBrace: return
+    var depth = 0
+    while self.tok.kind != TokenKind.Eof:
+        if self.tok.kind == TokenKind.LBrace: inc depth
+        elif self.tok.kind == TokenKind.RBrace:
+            dec depth
+            if depth == 0:
+                self.advance()
+                return
+        self.advance()
+
 proc parseTypeExpression(self: var Parser): string =
     ## Type annotations are kept as (normalized) text: `int`, `str | none`,
     ## `list[int | str]`, `dict[str, list[int | none]]`, `Optional[int]`.
@@ -566,10 +607,47 @@ proc parseTypeExpression(self: var Parser): string =
     ##           union  := atom ('|' atom)*
     ##           atom   := NAME | 'none' | NAME '[' union (',' union)* ']'
     ##                   | '(' union (',' union)* [','] ')'
+    ##                   | '{' [field (',' field)*] '}'      (object type)
+    ##                   | '[' [union (',' union)*] ']'      (literal list)
+    ##                   | STRING | NUMBER | 'true' | 'false' | 'none'
+    ##                   | 'func' '(' params ')' [':' union] 'do' '{...}'
+    ##           field  := NAME ':' union | STRING ':' union
+    ##
     ## Union alternatives are joined without spaces and a generic argument is
     ## itself a full union, so `dict[str, int | none]` splits at runtime only
     ## at the top-level `|`.
     proc parseUnion(self: var Parser): string
+    proc parseLiteral(self: var Parser): string =
+        ## A literal value used as a type (e.g. `"red"` in a union).
+        case self.tok.kind
+        of TokenKind.String, TokenKind.RawString:
+            let value = self.tok.value
+            self.advance()
+            return escapeLiteral(value)
+        of TokenKind.Integer:
+            let value = self.tok.value
+            self.advance()
+            return value
+        of TokenKind.Float:
+            let value = self.tok.value
+            self.advance()
+            return value
+        of TokenKind.Sub:
+            self.advance()
+            let value = "-" & self.tok.value
+            self.advance()
+            return value
+        of TokenKind.True:
+            self.advance()
+            return "true"
+        of TokenKind.False:
+            self.advance()
+            return "false"
+        of TokenKind.None:
+            self.advance()
+            return "none"
+        else:
+            self.raiseErrorWithCurrentToken("Expected a literal value in type")
     proc parseAtom(self: var Parser): string =
         if self.tok.kind == TokenKind.LParen:
             self.advance()
@@ -584,6 +662,71 @@ proc parseTypeExpression(self: var Parser): string =
                 ## Parentheses only group a type: `(int | str)` -> `int|str`.
                 return items[0]
             return "(" & items.join(", ") & ")"
+        if self.tok.kind == TokenKind.LBrace:
+            ## Object type: `{name:str, age:int}`.
+            self.advance()
+            var fields: seq[string] = @[]
+            if self.tok.kind != TokenKind.RBrace:
+                while true:
+                    var fieldName = ""
+                    if self.tok.kind in {TokenKind.String, TokenKind.RawString}:
+                        fieldName = escapeLiteral(self.tok.value)
+                        self.advance()
+                    elif self.tok.kind == TokenKind.Identifier:
+                        fieldName = self.parseName()
+                    else:
+                        self.raiseErrorWithCurrentToken("Expected a field name in object type")
+                    self.expect(TokenKind.Colon, "Expected ':' after object type field '" & fieldName & "'")
+                    let fieldType = self.parseUnion()
+                    fields.add(fieldName & ":" & fieldType)
+                    if not self.match(TokenKind.Comma): break
+                    if self.tok.kind == TokenKind.RBrace: break
+            self.expect(TokenKind.RBrace, "Expected '}' in object type")
+            return "{" & fields.join(", ") & "}"
+        if self.tok.kind == TokenKind.LBracket:
+            ## Literal list type: `["sobuj", "masum"]`.
+            self.advance()
+            var items: seq[string] = @[]
+            if self.tok.kind != TokenKind.RBracket:
+                while true:
+                    items.add(self.parseUnion())
+                    if not self.match(TokenKind.Comma): break
+                    if self.tok.kind == TokenKind.RBracket: break
+            self.expect(TokenKind.RBracket, "Expected ']' in list type")
+            return "[" & items.join(",") & "]"
+        if self.tok.kind in {TokenKind.String, TokenKind.RawString, TokenKind.Integer,
+                             TokenKind.Float, TokenKind.True, TokenKind.False, TokenKind.Sub}:
+            return self.parseLiteral()
+        if self.tok.kind in {TokenKind.Function, TokenKind.Func} and
+                self.peekKind() == TokenKind.LParen:
+            ## Function type: `func(a:int, b:str):int do{}`.
+            self.advance()
+            var parameters: seq[string] = @[]
+            self.expect(TokenKind.LParen, "Expected '(' in function type")
+            if self.tok.kind != TokenKind.RParen:
+                while true:
+                    var parameterName = ""
+                    if self.tok.kind == TokenKind.Identifier:
+                        parameterName = self.parseName()
+                    elif self.tok.kind in {TokenKind.Star, TokenKind.Mul, TokenKind.StarStar}:
+                        parameterName = "*"
+                        self.advance()
+                        if self.tok.kind == TokenKind.Identifier:
+                            parameterName = "*" & self.parseName()
+                    if self.match(TokenKind.Colon):
+                        parameterName &= ":" & self.parseUnion()
+                    parameters.add(parameterName)
+                    if self.match(TokenKind.Assign):
+                        discard self.parseExpression()
+                    if not self.match(TokenKind.Comma): break
+                    if self.tok.kind == TokenKind.RParen: break
+            self.expect(TokenKind.RParen, "Expected ')' in function type")
+            var signature = "func(" & parameters.join(", ") & ")"
+            if self.match(TokenKind.Colon):
+                signature &= ":" & self.parseUnion()
+            if self.match(TokenKind.Do):
+                self.skipBalancedBraces()
+            return signature
         var name = ""
         if self.tok.kind == TokenKind.None:
             self.advance()
@@ -1390,6 +1533,8 @@ proc parseOr(self: var Parser): Expr =
     binaryLevel(self, [TokenKind.Or], parseAnd)
 
 proc parseExpression(self: var Parser): Expr =
+    self.enterExpression()
+    defer: self.leaveExpression()
     var expression: Expr
     expression = self.parseOr()
     if self.tok.kind == TokenKind.If:
