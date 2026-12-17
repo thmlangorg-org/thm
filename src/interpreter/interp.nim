@@ -15,11 +15,17 @@ import ../semantic/validate as semantic
 import ../runtime/values
 import ../runtime/errors
 import ../errors/error as errorModule
+import ../loader/loader as moduleLoader
 
 export core
 export ast
 export values
 export errors
+
+proc shutdownRuntime*() =
+    ## Runtime shutdown: runs native module finalizers, releases module-owned
+    ## value handles and closes native libraries. Safe to call more than once.
+    moduleLoader.unloadAllNativeModules()
 
 proc runFile*(path: string, modulePaths: openArray[string] = [],
               scriptArgs: openArray[string] = []): seq[Value] =
@@ -31,7 +37,8 @@ proc runFile*(path: string, modulePaths: openArray[string] = [],
     var parser = newParser(lexer.tokenize(), path)
     let programs = parser.parse()
     semantic.validate(programs, path, source)
-    interpreter.interpret(programs)
+    result = interpreter.interpret(programs)
+    shutdownRuntime()
 
 proc runSource*(source: string, filePath = "<string>",
                modulePaths: openArray[string] = [],
@@ -44,7 +51,8 @@ proc runSource*(source: string, filePath = "<string>",
     var parser = newParser(lexer.tokenize(), filePath)
     let programs = parser.parse()
     semantic.validate(programs, filePath, source)
-    interpreter.interpret(programs)
+    result = interpreter.interpret(programs)
+    shutdownRuntime()
 
 proc formatThmError*(error: ThmError): string =
     formatError(error)

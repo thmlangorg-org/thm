@@ -375,3 +375,49 @@ proc displayKey*(key: string, original: Value): string =
     if original.kind == vkString: original.stringValue else: repr(original)
 
 
+
+proc computeC3Mro*(classObject: Value, bases: seq[Value]): tuple[ok: bool, mro: seq[Value]] =
+    ## Canonical C3 linearization shared by Thm source classes and the
+    ## native ABI (`thm_class_new`). `classObject` must be the class value
+    ## being created; each base must already have its `mro` computed.
+    ## Returns `ok == false` (with an empty mro) for an inconsistent hierarchy.
+    var remaining: seq[seq[Value]] = @[]
+    for base in bases:
+        if base.kind != vkClass:
+            return (false, newSeq[Value]())
+        remaining.add(base.classValue.mro)
+    if bases.len > 0:
+        remaining.add(bases)
+    var mro: seq[Value] = @[classObject]
+    while true:
+        var hasEntries = false
+        for sequence in remaining:
+            if sequence.len > 0:
+                hasEntries = true
+                break
+        if not hasEntries:
+            break
+        var candidate = noneValue()
+        for sequence in remaining:
+            if sequence.len == 0:
+                continue
+            let head = sequence[0]
+            var appearsInTail = false
+            for other in remaining:
+                for index in 1 ..< other.len:
+                    if other[index].classValue == head.classValue:
+                        appearsInTail = true
+                        break
+                if appearsInTail:
+                    break
+            if not appearsInTail:
+                candidate = head
+                break
+        if candidate.kind != vkClass:
+            return (false, newSeq[Value]())
+        mro.add(candidate)
+        for index in 0 ..< remaining.len:
+            if remaining[index].len > 0 and
+                    remaining[index][0].classValue == candidate.classValue:
+                remaining[index].delete(0)
+    (true, mro)

@@ -131,9 +131,9 @@ second.value + count
                 let library = root / "native_demo.so"
                 let cSource = root / "native_demo.c"
                 writeFile(cSource, "const char *thm_init(void) { return " &
-                    "\"func answer() { return 42 }\\n\"; }\\n")
+                    "\"func answer() { return 42 }\\n\"; }\n")
                 let buildCommand = quoteShell(compiler) & " -shared -fPIC -o " &
-                    quoteShell(library) & " & quoteShell(cSource)
+                    quoteShell(library) & " " & quoteShell(cSource)
                 check execShellCmd(buildCommand) == 0
                 let main = root / "main.thm"
                 writeFile(main, "import native_demo\nnative_demo.answer()\n")

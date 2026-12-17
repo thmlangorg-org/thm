@@ -1,10 +1,13 @@
-# C, C++ ও Nim দিয়ে Thm native extension তৈরি
+# Creating Thm native extensions with C, C++ and Nim
 
-এই guide-এ C, C++ এবং Nim—তিন ভাষায় Thm native extension বানানোর সম্পূর্ণ প্রক্রিয়া আছে। সব উদাহরণ একই বর্তমান C ABI ব্যবহার করে: `int thm_module_init(thm_module *m)`। C ABI-এর canonical declaration ও helper [`thm.h`](thm.h)-এ; API-র সারসংক্ষেপ [`create.extension.md`](create.extension.md)-এ।
+This guide covers building a Thm native extension in C, C++ and Nim. Every
+example uses the current C ABI (`ABI version 2`): `int thm_module_init(thm_module *m)`.
+The canonical C declarations and inline helpers are in [`thm.h`](thm.h); the
+general extension API is summarized in [`create.extension.md`](create.extension.md).
 
-## কী বানাব
+## What we will build
 
-`greet` নামে একটি native module বানাব, যা Thm-এ `answer()` এবং `greet(name)` প্রকাশ করবে:
+A native module named `greet` that exposes `answer()` and `greet(name)` to Thm:
 
 ```thm
 import greet
@@ -13,16 +16,21 @@ print(greet.answer())
 print(greet.greet("Thm"))
 ```
 
-আশানুরূপ output `42` এবং `Hello, Thm`। Native library importing Thm process-এর ভেতর চলে।
+Expected output: `42` and `Hello, Thm`. The native library runs inside the Thm
+process.
 
-Thm পুরোনো `const char *thm_init(void)` bootstrap-ও নেয়; সেটি কেবল Thm source string ফেরায়, native callback register করতে পারে না। এই guide নতুন `thm_module_init` ABI দেখায়। একই library-তে দুই entry point থাকলে loader নতুন ABI-টিকে অগ্রাধিকার দেয়।
+Thm also still accepts the older `const char *thm_init(void)` bootstrap entry
+point, but it can only return a Thm source string and cannot register native
+callbacks. This guide uses the newer `thm_module_init` ABI. When a library has
+both entry points, the loader prefers the new ABI.
 
-## আগে যা লাগবে
+## Before you start
 
-- Thm executable এবং এই repository-র `thm.h`।
-- C ও C++-এর জন্য C/C++ compiler (`cc`/`gcc` এবং `c++`/`g++`)।
-- Nim-এর জন্য Nim 2.0.16+ এবং Nim-এর ব্যবহৃত C compiler।
-- Linux build command-গুলো repository root থেকে চালান, যাতে `-I.` দিয়ে `thm.h` পাওয়া যায়। অন্য directory হলে include path বদলান।
+- The Thm executable and the `thm.h` from this repository.
+- A C and C++ compiler (`cc`/`gcc` and `c++`/`g++`) for C/C++ modules.
+- Nim 2.0.16+ and its C compiler for Nim modules.
+- Run the Linux build commands from the repository root so `-I.` finds
+  `thm.h`; otherwise adjust the include path.
 
 ```sh
 cc --version
@@ -30,7 +38,66 @@ c++ --version
 nim --version
 ```
 
-## C দিয়ে তৈরি
+## ABI versioning and compatibility
+
+`thm.h` defines:
+
+- `THM_ABI_VERSION` — the major ABI version (`2`).
+- `THM_ABI_MINOR` — the minor ABI version (`0`).
+
+`THM_MODULE_INIT()` exports two symbols along with the entry point:
+
+```c
+const int thm_abi_version; /* major version, 2 */
+const int thm_abi_minor;   /* minor version, 0 */
+```
+
+Before calling `thm_module_init`, the loader reads both symbols and checks
+them:
+
+- **Same major version, module minor <= runtime minor** — accepted.
+- **Same major version, module minor > runtime minor** — rejected (the module
+  was built against a newer header than the runtime supports).
+- **Different major version** — rejected.
+
+A rejected module gets an import error naming the expected and reported
+versions, for example:
+
+```
+incompatible native ABI version: module reports 99.0, expected 2.0 (major version mismatch)
+```
+
+The rejected module's `thm_module_init` is never called, so it cannot register
+functions or mutate runtime state.
+
+### Legacy policy
+
+A module that exports neither `thm_abi_version` nor `thm_abi_minor` predates
+versioning and is treated as **legacy ABI 1** (major 1, minor 0). It is
+accepted when the runtime supports the legacy ABI (`THM_LEGACY_ABI_SUPPORTED`
+is `1`). A module that exports `thm_abi_minor` without `thm_abi_version` is
+malformed and rejected.
+
+### Versioning rules for future changes
+
+- **ABI-compatible changes**: appending new fields to the end of `thm_api`,
+  adding `THM_STATUS_*` codes or inline helpers. Major stays the same; minor
+  is incremented. The host's `thm_api` table is a superset of an older
+  module's view, so old modules keep working.
+- **ABI-breaking changes**: reordering, resizing or reinterpreting an existing
+  field of `thm_api`, or changing the meaning of an existing function. Major
+  is incremented; old modules are rejected.
+
+Feature detection inside a module:
+
+- `module->api->abi_version` / `module->api->abi_minor` — the host's version.
+- `module->api->size` — `sizeof(thm_api)` as compiled by the host.
+- `THM_ABI_HAS(api, field)` — true when the host table contains `field`
+  (use before calling any function added after ABI 1).
+- `module->api->features` — bitmask of `THM_FEATURE_*` capabilities; test with
+  `THM_HAS_FEATURE(api, THM_FEATURE_CONTAINERS)` etc.
+
+## Creating with C
 
 `greet.c`:
 
@@ -69,7 +136,7 @@ Linux build:
 cc -std=c99 -Wall -Wextra -fPIC -shared -I. -o greet.so greet.c
 ```
 
-## C++ দিয়ে তৈরি
+## Creating with C++
 
 `greet.cpp`:
 
@@ -106,9 +173,12 @@ Linux build:
 c++ -std=c++17 -Wall -Wextra -fPIC -shared -I. -o greet.so greet.cpp
 ```
 
-`THM_MODULE_INIT()` expands to an exported `extern "C"` entry point in C++, so symbol name mangling is handled by the macro. Callback-এ C++ exception throw করবেন না; Thm error API ব্যবহার করুন।
+`THM_MODULE_INIT()` expands to an exported `extern "C"` entry point and the
+version symbols in C++, so symbol name mangling is handled by the macro.
+**Do not let C++ exceptions escape a callback or an API function.** Catch them
+inside your callback and report them with `thm_error`.
 
-## Nim দিয়ে তৈরি
+## Creating with Nim
 
 `greet.nim`:
 
@@ -153,6 +223,12 @@ proc thmModuleInit(module: ptr ThmModule): cint
   thmFunction(module, "answer", answer, 0, 0)
   thmFunction(module, "greet", greet, 1, 1)
   0
+
+# ABI version symbols read by the host before thm_module_init is called.
+{.emit: """
+THM_EXPORT const int thm_abi_version = 2;
+THM_EXPORT const int thm_abi_minor = 0;
+""".}
 ```
 
 Linux build:
@@ -161,25 +237,31 @@ Linux build:
 nim c --app:lib --noMain:on --passC:-I. --out:greet.so greet.nim
 ```
 
-`--app:lib` shared library বানায়, `--noMain:on` standalone `main` বাদ দেয়, আর `--passC:-I.` generated C code-কে `thm.h` খুঁজতে সাহায্য করে। Nim source-এর callback এবং exported entry point-এ C calling convention (`cdecl`) রাখা হয়েছে।
+`--app:lib` builds a shared library, `--noMain:on` omits a standalone `main`,
+and `--passC:-I.` lets the generated C code find `thm.h`. In Nim, callbacks
+and the exported entry point use the C calling convention (`cdecl`). Nim
+exceptions are caught by the host's exception boundary and converted to ABI
+errors; still, return `nil` after calling `thmError`.
 
-## তিন ক্ষেত্রেই build-এর পর যাচাই
+## Verifying the build
 
-Linux-এ entry point export হয়েছে কিনা দেখুন:
-
-```sh
-nm -D greet.so | grep thm_module_init
-```
-
-`nm` না থাকলে:
+On Linux, check that the entry point and version symbols are exported:
 
 ```sh
-readelf -Ws greet.so | grep thm_module_init
+nm -D greet.so | grep -E 'thm_module_init|thm_abi_'
 ```
 
-`thm_module_init` symbol অনুপস্থিত হলে library load হবে না। Header এবং runtime একই Thm checkout/version থেকে নিন। Header-এ `THM_ABI_VERSION` আছে, তবে বর্তমান loader সেটি যাচাই করে না।
+If `nm` is not available:
 
-## Thm-এ import ও চালানো
+```sh
+readelf -Ws greet.so | grep -E 'thm_module_init|thm_abi_'
+```
+
+If `thm_module_init` is missing, the library will not load. If `thm_abi_version`
+is missing, the library is treated as legacy ABI 1. Header and runtime must
+come from the same Thm checkout/version.
+
+## Importing and running in Thm
 
 `demo.thm`:
 
@@ -190,42 +272,180 @@ print(greet.answer())
 print(greet.greet("Thm"))
 ```
 
-`greet.so` ও `demo.thm` একই directory-তে রেখে চালান:
+Keep `greet.so` and `demo.thm` in the same directory, then run:
 
 ```sh
 ./thm demo.thm
 ```
 
-অথবা অন্য directory-র library-র জন্য:
+Or use a library in another directory:
 
 ```sh
 thm -I /path/to/native/modules demo.thm
 ```
 
-Loader importing script-এর directory আগে দেখে; তারপর `~/.thm/lib`, executable-এর পাশের `lib/` এবং `-I` paths দেখে। `import greet`-এর ক্ষেত্রে platform suffix `.so`, `.dylib`, `.dll` সবই খোঁজা হয়; platform-এর suffix আগে। একই directory-তে `greet.thm` থাকলে সেটি native library-র আগে resolve হবে। Native library load ও module initialization একবার হয়, handle process শেষ হওয়া পর্যন্ত খোলা থাকে।
+The loader checks the importing script's directory first, then `~/.thm/lib`,
+`lib/` next to the executable, and the `-I` paths. For `import greet`, the
+platform suffixes `.so`, `.dylib`, `.dll` are searched, with the platform's
+suffix first. If `greet.thm` exists in the same directory, it is resolved
+before a native library. A native library is loaded and initialized once per
+canonical path: libraries are cached by canonical path (symlinks resolved and
+absolute), so importing the same library again, through an alias, or through a
+symlink returns the same initialized module without calling `thm_module_init`
+a second time. The handle stays open until the process exits or the runtime
+shuts down.
 
-## Callback-এ argument/value ব্যবহার
+## Using arguments and values inside callbacks
 
-Header helper দিয়ে Thm value পড়া ও তৈরি করা যায়:
+The header helpers read and create Thm values:
 
-- `thm_args_count`, `thm_args_at`: positional argument পড়া। Index শূন্য থেকে শুরু।
-- `thm_args_keyword_count`, `thm_args_keyword_name`, `thm_args_keyword_value`: keyword argument দেখা। Keyword count `minArgs`/`maxArgs`-এ ধরা হয় না।
-- `thm_args_receiver`: instance method-এ instance, class method-এ class ফেরায়; সাধারণ function/static method-এ `NULL`।
-- `thm_kind_of`: value kind দেখা। `thm_as_int`, `thm_as_float`, `thm_as_bool`, `thm_as_string`: type পরীক্ষা করে মান পড়া; `ok` pointer-এ সফল হলে 1 লেখা হয়।
-- `thm_none`, `thm_bool`, `thm_int`, `thm_float`, `thm_string`: scalar value তৈরি। `thm_list`, `thm_list_append`, `thm_dict`, `thm_dict_set`, `thm_tuple`: collection তৈরি ও পূরণ।
-- `thm_error(module, "ValueError", "message")`: Thm exception রিপোর্ট। Callback থেকে এরপর `NULL`/Nim `nil` ফেরান। Exception name হিসেবে Thm-এ থাকা exception class ব্যবহার করুন।
+- `thm_args_count`, `thm_args_at` — positional arguments (0-based).
+- `thm_args_keyword_count`, `thm_args_keyword_name`, `thm_args_keyword_value` —
+  keyword arguments. Keyword count is not covered by `min_args`/`max_args`.
+- `thm_args_receiver` — the instance in an instance method, the class in a
+  class method, `NULL` in a plain function or static method.
+- `thm_kind_of` — value kind (`THM_KIND_*`). `thm_as_int`, `thm_as_float`,
+  `thm_as_bool`, `thm_as_string` check the type and read the value; `ok`
+  receives 1 on success.
+- `thm_none`, `thm_bool`, `thm_int`, `thm_float`, `thm_string` — scalar value
+  constructors. `thm_list`, `thm_list_append`, `thm_list_get`, `thm_list_set`,
+  `thm_dict`, `thm_dict_set`, `thm_dict_get`, `thm_dict_get_item`,
+  `thm_tuple`, `thm_as_list`, `thm_as_dict` — containers.
+- `thm_data` / `thm_bytes` — binary data stored in a string value (bytes may
+  contain NUL).
+- `thm_repr`, `thm_type_name`, `thm_compare` — textual representation, Thm
+  type name and total ordering.
+- `thm_error(module, "ValueError", "message")` — report a Thm exception. The
+  callback must return `NULL`/Nim `nil` afterwards. Use an exception class
+  name that exists in Thm.
+- `thm_exception(module, "ValueError", "message")` — create an exception value
+  handle.
+- `thm_get_error` / `thm_clear_error` — read or clear the error recorded in
+  the current call context.
 
-Keyword argument support callback access করতে পারে, তবে API নিজে parameter binding বা required keyword validation করে না; callback-কে keyword নাম খুঁজে ও value যাচাই করে নিতে হবে।
+Keyword arguments can be accessed by callbacks, but the API does not bind or
+validate required keyword parameters; callbacks must look up keyword names and
+validate values themselves. A callback that does not accept keywords should
+reject any that are passed:
 
-## Class ও type alias register করা
+```c
+if (thm_args_keyword_count(m, args) > 0) {
+    thm_error(m, "TypeError", "answer() takes no keyword arguments");
+    return NULL;
+}
+```
 
-`thm.h`-এ class helper-ও আছে: `thm_class_new`, `thm_class_method`, `thm_class_static_method`, `thm_class_class_method`, `thm_class_property`, `thm_class_attr`, `thm_export_class`। Type alias-এর জন্য `thm_typedef`; module load-এর সময় চালানোর অতিরিক্ত Thm declaration-এর জন্য `thm_source`। C/C++-এ header-এর helper সরাসরি ব্যবহার করুন। Nim-এ ব্যবহার করতে হলে প্রয়োজনীয় helper-এর `importc` declaration এবং opaque handle type যোগ করুন, যেমন Nim উদাহরণে করা হয়েছে। C helper-গুলো `thm.h`-এ inline থাকায় আলাদা Thm library link দরকার নেই।
+### Integer width
 
-বর্তমান ABI-তে opaque instance-এর arbitrary field read/write বা stable identity API নেই। ফলে class এবং native method export সম্ভব হলেও সাধারণ native per-instance state সরাসরি Thm instance-এ রাখা যায় না। এ ধরনের state-সহ class দরকার হলে ABI-তে field/host-data API না আসা পর্যন্ত Thm source-এ class রাখুন অথবা extension design-এ state না রাখার ব্যবস্থা করুন।
+Thm integers are platform-sized signed integers: 64-bit on 64-bit hosts and
+32-bit on 32-bit hosts. `thm_int(m, value)` takes a `long long`. On a 32-bit
+host, a value outside the Thm int range is rejected with an `OverflowError`
+(and `NULL` returned) instead of being silently truncated. Values round-trip
+unchanged on 64-bit hosts.
 
-## Windows ও macOS
+## Error handling, handles and threading
 
-Output filename অবশ্যই import name-এর সঙ্গে মেলান (`greet.dylib` on macOS, `greet.dll` on Windows). Nim-কে platform-এর C toolchain দিয়েও build করতে হবে.
+### Error state
+
+Every callback invocation has its own error context. `thm_error` records the
+error on the current call, so:
+
+- nested callbacks do not overwrite each other's errors;
+- an error from a failed callback never leaks into a later, unrelated call;
+- errors recorded during `thm_module_init` belong to module initialization
+  (return non-zero from init after calling `thm_error`).
+
+If a callback returns `NULL`, or throws a Nim exception, the host converts that
+into a Thm exception raised in the calling Thm code. A Nim exception is caught
+at the C boundary and never unwinds into C/C++. A callback that returns `NULL`
+without setting an error raises a `RuntimeError`.
+
+### Handles
+
+Handles (`thm_value *`, `thm_class *`, `thm_args *`, `thm_module *`) are opaque
+and validated by the host before use. Null handles are accepted only where
+documented; an unknown, foreign or released handle is rejected with an error
+(`NULL` or `THM_STATUS_INVALID_ARGUMENT`) and never dereferenced.
+
+Value handles are reference counted:
+
+- `thm_value_retain(m, handle)` takes an extra reference.
+- `thm_value_release(m, handle)` drops one. When the count reaches zero the
+  handle is released and any later use is rejected. Double release is rejected
+  safely with `THM_STATUS_INVALID_ARGUMENT`.
+- Handles created by a module and not retained by native code are released
+  when the module is unloaded.
+- Values reachable from Thm stay valid for as long as Thm can reach them.
+
+Containers return status codes (`THM_STATUS_OK` or a `THM_STATUS_*` error) and
+accept negative list indexes (counted from the end), matching Thm semantics.
+`thm_dict_get` returns `NULL` for a missing key without recording an error;
+`thm_dict_get_item` records a `KeyError`.
+
+### Threading
+
+The Thm runtime and this ABI are **single-threaded**. All ABI calls, callbacks
+and module loads must happen on the thread that imported the module. Calls
+from any other thread are rejected: functions returning a handle return `NULL`,
+functions returning `int` return `THM_STATUS_ERROR` and record a
+`RuntimeError`, and shared state is not touched. Native code must not call
+back into Thm from another thread.
+
+## Registering classes and type aliases
+
+`thm.h` also provides class helpers: `thm_class_new`, `thm_class_method`,
+`thm_class_static_method`, `thm_class_class_method`, `thm_class_property`,
+`thm_class_attr`, `thm_class_as_value`, `thm_export_class`. Use `thm_typedef`
+for type aliases and `thm_source` for extra Thm declarations executed when the
+module loads. In C/C++ use the header helpers directly. In Nim, declare the
+`importc` helpers and opaque handle type you need, as in the Nim example above.
+The C helpers are `static inline` in `thm.h`, so no separate Thm library link
+is needed.
+
+### Classes and multiple inheritance
+
+`thm_class_new(m, "Name", "Base1,Base2")` accepts a comma-separated base list
+or `NULL`/`""` for no base. Bases are resolved in the module's exports, then
+among classes already created by this module, then in the global namespace
+(e.g. `"Exception"`). The class's method resolution order is computed with the
+same C3 linearization as Thm source classes (`computeC3Mro` in
+`runtime/values.nim`), so native and Thm-defined classes share identical
+lookup semantics. An inconsistent hierarchy fails with a `TypeError` and
+`thm_class_new` returns `NULL`.
+
+### Properties
+
+`thm_class_property(cls, name, getter, setter)` enforces these calling
+conventions before invoking the native callback:
+
+- **getter** — `thm_args_receiver(m, args)` is the instance; zero positional
+  and zero keyword arguments.
+- **setter** — receiver is the instance; positional argument 0 is the new
+  value; no keyword arguments.
+
+Unexpected positional or keyword arguments raise `TypeError` before the
+callback runs. A property callback that fails restores the receiver/context
+state exactly like ordinary method callbacks (shared dispatch with
+`try/finally`), so a later callback is unaffected.
+
+Current ABI limitations: opaque instances cannot have arbitrary fields
+read/written, so per-instance native state cannot be stored directly on a Thm
+instance. Keep stateful classes in Thm source or design the extension without
+per-instance native state.
+
+## Module lifecycle and unloading
+
+A module can register a finalizer with `thm_set_finalizer(m, callback)`. The
+finalizer is called once when the module is unloaded (for example through
+`unloadAllNativeModules` at runtime shutdown), before the library is closed.
+A module may also call `thm_module_unload(m)` to run its finalizer itself.
+Libraries and handles stay valid for the process lifetime; Thm does not unload
+a library while callbacks or values from it are still imported and in use.
+
+## Windows and macOS
+
+Output filenames must match the import name (`greet.dylib` on macOS,
+`greet.dll` on Windows). Build Nim with the platform's C toolchain.
 
 macOS commands:
 
@@ -243,19 +463,40 @@ g++ -std=c++17 -shared -I. -o greet.dll greet.cpp
 nim c --app:lib --noMain:on --passC:-I. --out:greet.dll greet.nim
 ```
 
-Nim Windows build-এ MinGW ব্যবহার করলে প্রয়োজনমতো `--cc:gcc` দিন। Cross compile করলে Nim target, C compiler এবং output suffix একই target-এর হতে হবে। Platform অনুযায়ী symbol inspection tool দিয়ে `thm_module_init` export হয়েছে কিনা দেখুন।
+When using MinGW for Nim on Windows, pass `--cc:gcc` if needed. For
+cross-compilation the Nim target, C compiler and output suffix must match the
+target. Verify that `thm_module_init`, `thm_abi_version` and `thm_abi_minor`
+are exported with the platform's symbol inspection tool.
 
-## সাধারণ সমস্যা
+## Common problems
 
-- **Module resolve হচ্ছে না:** `greet.so` নাম, directory এবং `-I` path পরীক্ষা করুন। File-টি importing `.thm` script-এর পাশেই রেখে আগে চেষ্টা করুন।
-- **`thm_module_init` নেই:** `nm -D greet.so`/platform equivalent দিয়ে symbol পরীক্ষা করুন; export pragma ও C ABI calling convention ঠিক করুন।
-- **Shared library load হয় না:** Nim/C compiler output দেখুন; architecture (x86_64/ARM), OS এবং dynamic dependencies মিলিয়ে নিন।
-- **Header পাওয়া যায় না:** C/C++-এ `-I.` এবং Nim-এ `--passC:-I.` repository root নির্দেশ করছে কিনা পরীক্ষা করুন; প্রয়োজন হলে include path absolute করুন।
-- **Callback থেকে ভুল ফল/error:** `minArgs`/`maxArgs`, `ok` flag এবং `nil` ফেরানোর আগে `thm_error` call হয়েছে কিনা পরীক্ষা করুন।
-- **ABI mismatch:** `thm.h` এবং interpreter একই checkout/revision-এর হওয়া দরকার। Header-এ ABI version field থাকলেও বর্তমান loader সেটি যাচাই করে না।
+- **Module is not resolved:** check the `greet.so` name, directory and `-I`
+  paths. Try putting the file next to the importing `.thm` script first.
+- **`thm_module_init` missing:** check the symbol with `nm -D greet.so` or
+  the platform equivalent; verify the export pragma and the C calling
+  convention.
+- **Shared library does not load:** check the Nim/C compiler output;
+  architecture (x86_64/ARM), OS and dynamic dependencies must match.
+- **Header not found:** make sure `-I.` in C/C++ and `--passC:-I.` in Nim
+  point to the repository root; use an absolute include path if needed.
+- **Wrong result or error from a callback:** check `min_args`/`max_args`, the
+  `ok` flag, and that `thm_error` is called before returning `NULL`.
+- **ABI mismatch:** the header and interpreter must come from the same
+  checkout. The loader checks `thm_abi_version`/`thm_abi_minor` before calling
+  `thm_module_init`; the error message names the expected and reported
+  versions.
+- **"called from a different thread":** the ABI is single-threaded; call only
+  from the importing thread.
+- **`OverflowError` from `thm_int`:** the value does not fit a 32-bit Thm
+  integer on a 32-bit host.
 
-Native library interpreter process-এর ভেতর চলে এবং সেই process-এর permissions পায়। কেবল বিশ্বাসযোগ্য library load করুন।
+Native libraries run inside the interpreter process and get its permissions.
+Only load libraries you trust.
 
 ## Legacy `thm_init`
 
-পুরোনো source-bootstrap ABI-তে C, C++ বা Nim থেকে `thm_init` export করে static null-terminated Thm source ফেরানো যায়। ঐ পদ্ধতিতে native callback বা `thm_value` register করা যায় না। নতুন extension-এর জন্য এই guide-এর `thm_module_init` পদ্ধতি ব্যবহার করুন।
+The older source-bootstrap ABI allows exporting `thm_init` from C, C++ or Nim
+returning a static null-terminated Thm source string. That approach cannot
+register native callbacks or `thm_value`s. Use the `thm_module_init` approach
+in this guide for new extensions; legacy modules are still accepted when they
+export no ABI version symbols.

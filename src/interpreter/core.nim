@@ -289,6 +289,12 @@ proc newInterpreter*(filePath = "", moduleSearchPaths: openArray[string] = [],
     result.environment = result.globals
     result.sourceStack.add(sourceOf(filePath))
     result.installBuiltins()
+    ## Native code creating exception values (`thm_exception`) resolves the
+    ## real built-in exception classes through this hook.
+    let globals = result.globals
+    native_abi.exceptionLookup = proc(name: string): Value =
+        let found = globals.lookup(name)
+        if found.found: found.value else: noneValue()
     activeInterpreter = result
 
 proc installRuntimeHooks() =
@@ -1431,49 +1437,13 @@ proc buildClass(self: Interpreter, expr: ClassExpr): Value =
                          bases: bases, source: self.currentLocation(expr),
                          isException: isException, parentException: parentException)
     let classObject = classValue(klass)
-    ## Compute C3 linearization. A simple concatenation works for single
-    ## inheritance but gives incorrect lookup order for diamonds and accepts
-    ## contradictory multiple inheritance hierarchies.
-    var remaining: seq[seq[Value]] = @[]
-    for base in bases:
-        remaining.add(base.classValue.mro)
-    if bases.len > 0:
-        remaining.add(bases)
-    var mro: seq[Value] = @[classObject]
-    while true:
-        var hasEntries = false
-        for sequence in remaining:
-            if sequence.len > 0:
-                hasEntries = true
-                break
-        if not hasEntries:
-            break
-
-        var candidate = noneValue()
-        for sequence in remaining:
-            if sequence.len == 0:
-                continue
-            let head = sequence[0]
-            var appearsInTail = false
-            for other in remaining:
-                for index in 1 ..< other.len:
-                    if other[index].classValue == head.classValue:
-                        appearsInTail = true
-                        break
-                if appearsInTail:
-                    break
-            if not appearsInTail:
-                candidate = head
-                break
-        if candidate.kind != vkClass:
-            self.normalizeError("TypeError", "cannot create a consistent method resolution order " &
-                                "for class '" & expr.name & "'", self.currentLocation(expr))
-        mro.add(candidate)
-        for index in 0 ..< remaining.len:
-            if remaining[index].len > 0 and
-                    remaining[index][0].classValue == candidate.classValue:
-                remaining[index].delete(0)
-    klass.mro = mro
+    ## Canonical C3 linearization, shared with native ABI classes
+    ## (`computeC3Mro` in runtime/values.nim).
+    let linearized = computeC3Mro(classObject, bases)
+    if not linearized.ok:
+        self.normalizeError("TypeError", "cannot create a consistent method resolution order " &
+                            "for class '" & expr.name & "'", self.currentLocation(expr))
+    klass.mro = linearized.mro
 
     let savedEnvironment = self.environment
     let classEnvironment = newEnvironment(savedEnvironment)
@@ -2455,6 +2425,23 @@ method visitTryExpr*(self: Interpreter, expr: TryExpr): Value =
     var resultValue = noneValue()
     var pending: ref CatchableError = nil
     var completed = false
+    proc runExceptClauses(thrownValue: Value): bool =
+        ## Tries the except clauses against `thrownValue`; raises/returns from
+        ## a matching clause propagate to the caller (which captures them).
+        for clause in expr.exceptClauses:
+            if self.valueMatchesException(thrownValue, clause.exceptionName):
+                let savedException = self.currentException
+                self.currentException = thrownValue
+                if clause.alias.len > 0:
+                    self.environment.define(clause.alias, thrownValue)
+                try:
+                    resultValue = self.executeBlock(clause.body)
+                finally:
+                    self.currentException = savedException
+                    if clause.alias.len > 0:
+                        self.environment.values.del(clause.alias)
+                return true
+        false
     try:
         try:
             resultValue = self.executeBlock(expr.tryBody)
@@ -2469,22 +2456,7 @@ method visitTryExpr*(self: Interpreter, expr: TryExpr): Value =
             # run the matching except clause; anything it raises/returns is
             # captured into `pending` so `finally` still runs exactly once
             try:
-                var matched = false
-                for clause in expr.exceptClauses:
-                    if self.valueMatchesException(thrown.value, clause.exceptionName):
-                        matched = true
-                        let savedException = self.currentException
-                        self.currentException = thrown.value
-                        if clause.alias.len > 0:
-                            self.environment.define(clause.alias, thrown.value)
-                        try:
-                            resultValue = self.executeBlock(clause.body)
-                        finally:
-                            self.currentException = savedException
-                            if clause.alias.len > 0:
-                                self.environment.values.del(clause.alias)
-                        break
-                if not matched:
+                if not runExceptClauses(thrown.value):
                     pending = self.errorFromThrow(thrown)
             except ThrowSignal as forwarded:
                 pending = self.errorFromThrow(forwarded)
@@ -2494,6 +2466,26 @@ method visitTryExpr*(self: Interpreter, expr: TryExpr): Value =
                 pending = stopped
             except ContinueSignal as continued:
                 pending = continued
+            except ThmError as forwarded:
+                pending = forwarded
+        except ThmError as thrown:
+            ## Runtime errors raised by built-ins and native callbacks are
+            ## normalized ThmErrors; make them catchable like `raise`d
+            ## exceptions so native errors reach calling Thm code.
+            let thrownValue = self.exceptionValue(thrown.exceptionName, thrown.detail)
+            try:
+                if not runExceptClauses(thrownValue):
+                    pending = thrown
+            except ThrowSignal as forwarded:
+                pending = self.errorFromThrow(forwarded)
+            except ReturnSignal as returned:
+                pending = returned
+            except BreakSignal as stopped:
+                pending = stopped
+            except ContinueSignal as continued:
+                pending = continued
+            except ThmError as forwarded:
+                pending = forwarded
         except Defect as defect:
             let error = newThmError("RuntimeError", defect.msg, self.currentLocation(expr))
             self.attachTrace(error)

@@ -25,23 +25,86 @@ import ../modules/native_abi
 type
     LegacyNativeSourceProc = proc(): cstring {.cdecl.}
     NativeModuleInitProc = proc(module: ThmModuleHandle): cint {.cdecl.}
+    ## Status of a module's reported ABI version.
+    AbiStatus* = object
+        ok*: bool
+        legacy*: bool
+        reportedMajor*: int
+        reportedMinor*: int
+        message*: string
 
 var nativeHandles = initTable[string, LibHandle]()
+## Native modules are cached by canonical absolute path (see
+## `canonicalPath`), so importing the same library through an alias, a
+## relative path or a symlink initializes it once.
 var loadedNativeModules = initTable[string, ThmModuleBuilder]()
+
+proc canonicalPath*(path: string): string =
+    ## Stable cache key for a library path: absolute, symlinks resolved and
+    ## case-normalized where the platform allows it.
+    var absolute = absolutePath(path)
+    try:
+        absolute = expandSymlink(absolute)
+    except CatchableError:
+        discard
+    when defined(windows):
+        absolute = absolute.toLowerAscii
+    absolute
 
 proc isNativeLibrary*(path: string): bool =
     ## True when a resolved path is one of the supported shared-library formats.
     splitFile(path).ext.toLowerAscii in [".so", ".dll", ".dylib"]
 
+proc readNativeAbiVersion(handle: LibHandle, path: string): AbiStatus =
+    ## ABI version negotiation. The module reports the ABI version it was
+    ## compiled against through the `thm_abi_version` (major) and
+    ## `thm_abi_minor` (minor) symbols exported by THM_MODULE_INIT().
+    ##
+    ## Policy (documented in thm.h and create.native.extension.md):
+    ##  - module major must equal the host's THM_ABI_VERSION;
+    ##  - module minor must be <= the host's THM_ABI_MINOR;
+    ##  - a module exporting neither symbol is a legacy ABI 1 module and is
+    ##    accepted; a module exporting only `thm_abi_minor` is rejected.
+    result = AbiStatus(ok: true, legacy: true, reportedMajor: 1, reportedMinor: 0)
+    let majorSym = symAddr(handle, "thm_abi_version")
+    let minorSym = symAddr(handle, "thm_abi_minor")
+    if majorSym == nil and minorSym == nil:
+        ## Legacy policy: modules built before versioning are treated as ABI 1.
+        return
+    if majorSym == nil:
+        result.ok = false
+        result.message = "native module reports thm_abi_minor without thm_abi_version: " & path
+        return
+    let reportedMajor = cast[ptr cint](majorSym)[]
+    let reportedMinor =
+        if minorSym != nil: cast[ptr cint](minorSym)[]
+        else: 0
+    result.legacy = false
+    result.reportedMajor = int(reportedMajor)
+    result.reportedMinor = int(reportedMinor)
+    if reportedMajor != cint(THM_ABI_VERSION):
+        result.ok = false
+        result.message = "incompatible native ABI version: module reports " &
+            $reportedMajor & "." & $reportedMinor & ", expected " &
+            $THM_ABI_VERSION & "." & $THM_ABI_MINOR & " (major version mismatch)"
+        return
+    if reportedMinor > cint(THM_ABI_MINOR):
+        result.ok = false
+        result.message = "incompatible native ABI version: module reports " &
+            $reportedMajor & "." & $reportedMinor & ", runtime supports up to " &
+            $THM_ABI_VERSION & "." & $THM_ABI_MINOR & " (module minor version is newer)"
+        return
+    result.ok = true
+
 proc openNativeLibrary(path: string): LibHandle =
     ## Loads (once) and caches a native library for the process lifetime.
-    let absolute = absolutePath(path)
-    if absolute in nativeHandles:
-        return nativeHandles[absolute]
-    let handle = loadLib(absolute)
+    let key = canonicalPath(path)
+    if key in nativeHandles:
+        return nativeHandles[key]
+    let handle = loadLib(absolutePath(path))
     if handle == nil:
-        raise newException(IOError, "cannot load native module: " & absolute)
-    nativeHandles[absolute] = handle
+        raise newException(IOError, "cannot load native module: " & absolutePath(path))
+    nativeHandles[key] = handle
     handle
 
 proc loadNativeSource*(path: string): string =
@@ -67,33 +130,75 @@ proc loadNativeModule*(path, moduleName: string,
     ## module's exports, type aliases and any extra Thm source. If the library
     ## only provides the legacy `thm_init` source bootstrap, the returned
     ## builder carries that source in `sources`.
-    let absolute = absolutePath(path)
-    let handle = openNativeLibrary(absolute)
+    ##
+    ## Modules are cached by canonical path: loading the same library again
+    ## returns the existing builder without calling `thm_module_init` twice.
+    ##
+    ## Before `thm_module_init` runs, the library's reported ABI version is
+    ## checked (see `readNativeAbiVersion`). Incompatible modules are rejected
+    ## without being initialized, so they cannot register functions or mutate
+    ## runtime state.
+    let key = canonicalPath(path)
+    if key in loadedNativeModules:
+        return loadedNativeModules[key]
+    let handle = openNativeLibrary(path)
     let initEntry = cast[NativeModuleInitProc](symAddr(handle, "thm_module_init"))
-    let builder = newModuleBuilder(moduleName, absolute, lookup)
+    let builder = newModuleBuilder(moduleName, absolutePath(path), lookup)
+    builder.attachLibrary(cast[pointer](handle),
+        proc(lib: pointer) = unloadLib(cast[LibHandle](lib)))
     if initEntry != nil:
+        let abi = readNativeAbiVersion(handle, absolutePath(path))
+        if not abi.ok:
+            raise newException(IOError, "native module '" & moduleName &
+                "' rejected: " & abi.message)
         let status = callModuleInit(builder, initEntry)
-        if status != 0 or builder.pendingErrorMessage.len > 0:
+        let (errorName, errorMessage) = builder.pendingError()
+        if status != 0 or errorMessage.len > 0:
             let detail =
-                if builder.pendingErrorMessage.len > 0:
-                    builder.pendingErrorMessage
-                else:
-                    "thm_module_init returned " & $status
+                if errorMessage.len > 0: errorMessage
+                else: "thm_module_init returned " & $status
             let exceptionName =
-                if builder.pendingErrorName.len > 0: builder.pendingErrorName
+                if errorName.len > 0: errorName
                 else: "ImportError"
             raise newException(IOError, "native module '" & moduleName &
                 "' failed to initialize (" & exceptionName & "): " & detail)
+        loadedNativeModules[key] = builder
         return builder
     let legacyEntry = cast[LegacyNativeSourceProc](symAddr(handle, "thm_init"))
     if legacyEntry == nil:
         raise newException(IOError, "native module has no thm_module_init or thm_init entry point: " &
-                            absolute)
+                            absolutePath(path))
     let source = legacyEntry()
     if source == nil:
-        raise newException(IOError, "native module thm_init returned null: " & absolute)
+        raise newException(IOError, "native module thm_init returned null: " & absolutePath(path))
     builder.sources.add($source)
+    loadedNativeModules[key] = builder
     builder
+
+proc isNativeModuleLoaded*(path: string): bool =
+    ## True when the library at `path` (canonical path) is in the module cache.
+    canonicalPath(path) in loadedNativeModules
+
+proc unloadNativeModule*(path: string) =
+    ## Unloads a cached native module: runs its finalizer, releases the value
+    ## handles it created that native code did not retain, drops the cache
+    ## entry and closes the library. Libraries are never unloaded while they
+    ## are still imported by running code; this is meant for shutdown.
+    let key = canonicalPath(path)
+    if key in loadedNativeModules:
+        unloadModule(loadedNativeModules[key])
+        loadedNativeModules.del(key)
+        if key in nativeHandles:
+            nativeHandles.del(key)
+
+proc unloadAllNativeModules*() =
+    ## Runs finalizers and releases module-owned handles for every loaded
+    ## native module. Called at interpreter shutdown.
+    var keys: seq[string] = @[]
+    for key in loadedNativeModules.keys:
+        keys.add(key)
+    for key in keys:
+        unloadNativeModule(key)
 
 when defined(windows):
     const NativeLibrarySuffix* = ".dll"

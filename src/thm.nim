@@ -73,6 +73,7 @@ when isMainModule:
     try:
         var interpreter = newInterpreter(path, modulePaths, scriptArgs)
         discard interpreter.interpretSource(source, path)
+        shutdownRuntime()
     except NoStackError as error:
         stderr.write(errorModule.formatNoneStackError(error))
         quit(1)
