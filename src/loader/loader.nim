@@ -96,8 +96,23 @@ proc readNativeAbiVersion(handle: LibHandle, path: string): AbiStatus =
         return
     result.ok = true
 
+proc closeNativeHandle(key: string) =
+    ## Closes a library handle exactly once. A handle may be shared with a
+    ## live module (or a legacy source module); it is only closed when no
+    ## module still uses it.
+    if key in loadedNativeModules:
+        return
+    if key in nativeHandles:
+        let handle = nativeHandles[key]
+        nativeHandles.del(key)
+        if handle != nil:
+            try:
+                unloadLib(handle)
+            except CatchableError:
+                discard
+
 proc openNativeLibrary(path: string): LibHandle =
-    ## Loads (once) and caches a native library for the process lifetime.
+    ## Loads (once) and caches a native library until its module is unloaded.
     let key = canonicalPath(path)
     if key in nativeHandles:
         return nativeHandles[key]
@@ -141,37 +156,53 @@ proc loadNativeModule*(path, moduleName: string,
     let key = canonicalPath(path)
     if key in loadedNativeModules:
         return loadedNativeModules[key]
+    ## Bind the host-wide owner thread to the importing thread before any
+    ## module (or its callbacks) can call into the ABI.
+    initHostThread()
     let handle = openNativeLibrary(path)
     let initEntry = cast[NativeModuleInitProc](symAddr(handle, "thm_module_init"))
     let builder = newModuleBuilder(moduleName, absolutePath(path), lookup)
-    builder.attachLibrary(cast[pointer](handle),
-        proc(lib: pointer) = unloadLib(cast[LibHandle](lib)))
+    ## The library handle is owned by `nativeHandles[key]` and closed exactly
+    ## once by `closeNativeHandle` when the module is unloaded.
     if initEntry != nil:
         let abi = readNativeAbiVersion(handle, absolutePath(path))
         if not abi.ok:
+            closeNativeHandle(key)
             raise newException(IOError, "native module '" & moduleName &
                 "' rejected: " & abi.message)
         let status = callModuleInit(builder, initEntry)
         let (errorName, errorMessage) = builder.pendingError()
-        if status != 0 or errorMessage.len > 0:
+        if status != 0 or errorMessage.len > 0 or builder.failed:
             let detail =
                 if errorMessage.len > 0: errorMessage
                 else: "thm_module_init returned " & $status
             let exceptionName =
                 if errorName.len > 0: errorName
                 else: "ImportError"
+            ## Failed initialization follows the same cleanup path as a normal
+            ## unload: finalizer (if registered), owned handles, exports,
+            ## class handles, registry entry and the library handle.
+            unloadModule(builder)
+            closeNativeHandle(key)
             raise newException(IOError, "native module '" & moduleName &
                 "' failed to initialize (" & exceptionName & "): " & detail)
         loadedNativeModules[key] = builder
         return builder
     let legacyEntry = cast[LegacyNativeSourceProc](symAddr(handle, "thm_init"))
     if legacyEntry == nil:
+        unloadModule(builder)
+        closeNativeHandle(key)
         raise newException(IOError, "native module has no thm_module_init or thm_init entry point: " &
                             absolutePath(path))
     let source = legacyEntry()
     if source == nil:
+        unloadModule(builder)
+        closeNativeHandle(key)
         raise newException(IOError, "native module thm_init returned null: " & absolutePath(path))
+    ## Legacy modules keep the library loaded (their source string may point
+    ## into library storage) until the module is unloaded.
     builder.sources.add($source)
+    builder.state = msActive
     loadedNativeModules[key] = builder
     builder
 
@@ -186,10 +217,10 @@ proc unloadNativeModule*(path: string) =
     ## are still imported by running code; this is meant for shutdown.
     let key = canonicalPath(path)
     if key in loadedNativeModules:
-        unloadModule(loadedNativeModules[key])
+        let builder = loadedNativeModules[key]
         loadedNativeModules.del(key)
-        if key in nativeHandles:
-            nativeHandles.del(key)
+        unloadModule(builder)
+        closeNativeHandle(key)
 
 proc unloadAllNativeModules*() =
     ## Runs finalizers and releases module-owned handles for every loaded

@@ -68,13 +68,34 @@
  * released handle is rejected with an error (NULL return, or
  * THM_STATUS_INVALID_ARGUMENT) and never dereferenced.
  *
- * Value handles are reference counted: the host owns one reference while a
- * value is reachable from Thm (module exports, arguments, containers) and
- * native code may take extra references with thm_value_retain and drop them
- * with thm_value_release. A handle whose count reaches zero is released and
- * rejected if used afterwards; releasing a null or already-released handle is
- * an error, never a crash. When a module is unloaded, the host releases the
- * handles created by that module that native code did not retain.
+ * Value handles are reference counted. Every handle returned by the API owns
+ * one reference for the calling module (or the host when no module is active,
+ * e.g. in thm_module_init). Native code may take extra references with
+ * thm_value_retain and drop them with thm_value_release. A handle whose count
+ * reaches zero is released and rejected if used afterwards; releasing a null
+ * or already-released handle is an error, never a crash.
+ *
+ * Ownership summary (see also each function below):
+ *   - Constructors and accessors (thm_int, thm_string, thm_list, thm_as_list,
+ *     thm_list_get, thm_dict_get_item, thm_args_at, thm_args_receiver,
+ *     thm_args_keyword_value, thm_class_as_value, thm_exception,
+ *     thm_value_data, ...) return an OWNED handle: the caller must release it
+ *     with thm_value_release (or return it from the callback).
+ *   - A callback that returns a handle TRANSFERS it to the host; the host
+ *     consumes the returned handle's reference once the value has been read,
+ *     so a callback must not release the returned handle afterwards.
+ *   - Storing a value (thm_export, thm_class_attr, thm_list_append, thm_dict_set,
+ *     thm_tuple, thm_list_set) COPIES the Thm value into the target; the
+ *     handle stays owned by the caller and must still be released.
+ *   - thm_value_retain returns a new reference in the same handle (not a new
+ *     handle); thm_value_release drops one.
+ *   - When a module is fully unloaded, the host drops the references of all
+ *     handles that module never released, so extensions that follow the
+ *     contract do not leak. A handle explicitly released is removed from that
+ *     bookkeeping.
+ *   - When the library is unloaded, all callbacks and class methods it
+ *     registered become uncallable: invoking them raises a RuntimeError
+ *     before any code inside the unloaded library is entered.
  *
  * Error reporting:
  *   - `thm_error(m, "ValueError", "message")` records an error in the
@@ -87,20 +108,30 @@
  *     The interpreter raises the recorded exception in the Thm code that
  *     called the callback.
  *   - `thm_clear_error(m)` discards the current context's error.
- *   - `thm_get_error(m, &name, &message)` reads it back (ABI 2). Strings
- *     are borrowed from the host and stay valid until the next thm_error /
- *     thm_clear_error in the same context or the end of the call.
+ *   - `thm_get_error(m, &name, &message)` reads it back (ABI 2). The strings
+ *     are owned by the host for the process lifetime (never freed, never
+ *     reused); do not free them. A NULL out pointer is left untouched.
  *   - Exceptions never cross the C boundary in either direction: a Nim
  *     exception raised inside a callback is converted to an ABI error by
- *     the host before it reaches C. Native code must not throw C++
- *     exceptions through a callback or an API function.
+ *     the host before it reaches C, and an exception raised inside a
+ *     void-returning API function is recorded in the module's error context
+ *     (readable with thm_get_error) instead of being discarded. Native code
+ *     must not throw C++ exceptions through a callback or an API function.
+ *   - Void-returning API functions have no return value: they report failure
+ *     through the module's current error context (or the module's pending
+ *     error during thm_module_init, returned by thm_get_error).
+ *   - `thm_module_unload(m)` runs the finalizer and then fully unloads the
+ *     module: exports, value handles created by the module and the shared
+ *     library itself are released. After a successful unload the module
+ *     handle is stale; every API call with it returns the documented failure
+ *     value (NULL / THM_STATUS_INVALID_ARGUMENT) without touching memory.
  *
  * Threading: the Thm runtime and this ABI are single-threaded. All ABI
  * calls, callbacks and module loads must happen on the thread that
  * imported the module. Calls from any other thread are rejected: functions
  * returning a handle return NULL, functions returning int return
- * THM_STATUS_ERROR and record a RuntimeError, and the shared state is not
- * touched.
+ * THM_STATUS_ERROR and record a RuntimeError (when a valid handle is
+ * available), and the shared state is not touched.
  *
  * This header works from C (C99 or later) and from C++.
  */
@@ -133,14 +164,24 @@ typedef enum thm_status {
     THM_STATUS_FORBIDDEN = 7         /* call not allowed from this context */
 } thm_status;
 
-/* Feature bits reported in `api->features`. */
-#define THM_FEATURE_ERROR_CONTEXT 1u
-#define THM_FEATURE_HANDLE_REFS 2u
-#define THM_FEATURE_CONTAINERS 4u
-#define THM_FEATURE_COMPARE 8u
-#define THM_FEATURE_EXCEPTIONS 16u
-#define THM_FEATURE_BINARY_DATA 32u
-#define THM_FEATURE_FINALIZER 64u
+/*
+ * Feature bits reported in `api->features`.
+ *
+ * Every bit means "the host implements this capability and the matching
+ * functions are non-NULL in the table". Bit values are stable once released;
+ * the same table is mirrored in src/modules/native_abi.nim and a test
+ * compares the two.
+ */
+#define THM_FEATURE_ERROR_CONTEXT 1u  /* clear_error/get_error */
+#define THM_FEATURE_HANDLE_REFS 2u    /* value_retain/value_release */
+#define THM_FEATURE_CONTAINERS 4u     /* value_as_list/dict, list_get/set, dict_get/get_item */
+#define THM_FEATURE_COMPARE 8u        /* value_compare */
+#define THM_FEATURE_EXCEPTIONS 16u    /* make_exception */
+#define THM_FEATURE_BINARY_DATA 32u   /* value_data/value_bytes */
+#define THM_FEATURE_FINALIZER 64u     /* set_finalizer/module_unload */
+#define THM_FEATURE_ALL (THM_FEATURE_ERROR_CONTEXT | THM_FEATURE_HANDLE_REFS | \
+    THM_FEATURE_CONTAINERS | THM_FEATURE_COMPARE | THM_FEATURE_EXCEPTIONS | \
+    THM_FEATURE_BINARY_DATA | THM_FEATURE_FINALIZER)
 
 /* Value kinds returned by thm_kind(). */
 typedef enum thm_kind {
@@ -172,8 +213,12 @@ typedef void (*thm_module_finalizer)(thm_module *module);
  * Native callback signature. `args` holds the call's positional and keyword
  * arguments. A method callback also receives its receiver through
  * `thm_args_receiver(m, args)` (the instance, or the class for a classmethod).
- * Return a `thm_value *` created with thm_none/thm_int/thm_string/... or NULL
- * after calling `thm_error`.
+ * Return a `thm_value *` created with thm_none/thm_int/thm_string/..., or an
+ * already-owned handle, or NULL after calling `thm_error`. The returned
+ * handle is transferred to the host (the callback must not release it).
+ * The host consumes that reference once it has read the value; the Thm value
+ * itself stays alive as long as Thm code can reach it. Returning NULL after
+ * a recursive API call recorded an error reports that error.
  *
  * Positional argument counts are checked by the host before the callback
  * runs (`min_args`/`max_args`, -1 = unbounded). Keyword arguments are never
@@ -185,6 +230,22 @@ typedef void (*thm_module_finalizer)(thm_module *module);
  *     }
  */
 typedef thm_value *(*thm_cfunc)(thm_module *module, thm_args *args);
+
+/*
+ * C++ exception boundary. When thm.h is included from C++ (.cpp), the inline
+ * registration helpers wrap every callback in a small static trampoline that
+ * catches C++ exceptions and converts them into a recorded RuntimeError (the
+ * callback returns NULL), so a C++ exception never unwinds through the host's
+ * C frames. C modules get the callback unchanged (C has no exceptions).
+ * The pool holds THM_CXX_CALLBACK_SLOTS callbacks; more than that passes the
+ * raw callback through. The host is single-threaded.
+ */
+#define THM_CXX_CALLBACK_SLOTS 32
+#if defined(__cplusplus)
+static inline thm_cfunc thm_cxx_wrap_callback(thm_cfunc fn);
+#else
+#define thm_cxx_wrap_callback(fn) (fn)
+#endif
 
 /* The API table passed to every module in `module->api`. */
 typedef struct thm_api {
@@ -285,7 +346,13 @@ typedef struct thm_api {
     thm_value *(*value_data)(const void *data, size_t length);
     const void *(*value_bytes)(const thm_value *value, size_t *length);
 
-    /* module lifecycle */
+    /*
+     * module lifecycle. set_finalizer registers a finalizer (repeated calls
+     * replace it). module_unload runs the finalizer (at most once) and then
+     * fully unloads the module; it returns THM_STATUS_OK, THM_STATUS_ERROR
+     * when the module is already finalizing/unloaded or is invoked
+     * recursively, or THM_STATUS_INVALID_ARGUMENT for an unknown handle.
+     */
     void (*set_finalizer)(thm_module *module, thm_module_finalizer finalizer);
     int (*module_unload)(thm_module *module);
 } thm_api;
@@ -340,6 +407,62 @@ static inline void thm_error(thm_module *m, const char *exception_name,
     m->api->set_error(m, exception_name, message);
 }
 
+#if defined(__cplusplus)
+static thm_cfunc thm_cxx_callback_slots[THM_CXX_CALLBACK_SLOTS];
+static unsigned int thm_cxx_callback_used = 0;
+#define THM_CXX_TRAMPOLINE_ENTRY(N) \
+    static thm_value *thm_cxx_trampoline_##N(thm_module *m, thm_args *args) { \
+        try { \
+            return thm_cxx_callback_slots[N](m, args); \
+        } catch (...) { \
+            thm_error(m, "RuntimeError", "uncaught C++ exception in native callback"); \
+            return NULL; \
+        } \
+    } \
+    static const thm_cfunc thm_cxx_trampoline_entry_##N = thm_cxx_trampoline_##N;
+THM_CXX_TRAMPOLINE_ENTRY(0) THM_CXX_TRAMPOLINE_ENTRY(1) THM_CXX_TRAMPOLINE_ENTRY(2)
+THM_CXX_TRAMPOLINE_ENTRY(3) THM_CXX_TRAMPOLINE_ENTRY(4) THM_CXX_TRAMPOLINE_ENTRY(5)
+THM_CXX_TRAMPOLINE_ENTRY(6) THM_CXX_TRAMPOLINE_ENTRY(7) THM_CXX_TRAMPOLINE_ENTRY(8)
+THM_CXX_TRAMPOLINE_ENTRY(9) THM_CXX_TRAMPOLINE_ENTRY(10) THM_CXX_TRAMPOLINE_ENTRY(11)
+THM_CXX_TRAMPOLINE_ENTRY(12) THM_CXX_TRAMPOLINE_ENTRY(13) THM_CXX_TRAMPOLINE_ENTRY(14)
+THM_CXX_TRAMPOLINE_ENTRY(15) THM_CXX_TRAMPOLINE_ENTRY(16) THM_CXX_TRAMPOLINE_ENTRY(17)
+THM_CXX_TRAMPOLINE_ENTRY(18) THM_CXX_TRAMPOLINE_ENTRY(19) THM_CXX_TRAMPOLINE_ENTRY(20)
+THM_CXX_TRAMPOLINE_ENTRY(21) THM_CXX_TRAMPOLINE_ENTRY(22) THM_CXX_TRAMPOLINE_ENTRY(23)
+THM_CXX_TRAMPOLINE_ENTRY(24) THM_CXX_TRAMPOLINE_ENTRY(25) THM_CXX_TRAMPOLINE_ENTRY(26)
+THM_CXX_TRAMPOLINE_ENTRY(27) THM_CXX_TRAMPOLINE_ENTRY(28) THM_CXX_TRAMPOLINE_ENTRY(29)
+THM_CXX_TRAMPOLINE_ENTRY(30) THM_CXX_TRAMPOLINE_ENTRY(31)
+static const thm_cfunc thm_cxx_trampolines[THM_CXX_CALLBACK_SLOTS] = {
+    thm_cxx_trampoline_entry_0, thm_cxx_trampoline_entry_1, thm_cxx_trampoline_entry_2,
+    thm_cxx_trampoline_entry_3, thm_cxx_trampoline_entry_4, thm_cxx_trampoline_entry_5,
+    thm_cxx_trampoline_entry_6, thm_cxx_trampoline_entry_7, thm_cxx_trampoline_entry_8,
+    thm_cxx_trampoline_entry_9, thm_cxx_trampoline_entry_10, thm_cxx_trampoline_entry_11,
+    thm_cxx_trampoline_entry_12, thm_cxx_trampoline_entry_13, thm_cxx_trampoline_entry_14,
+    thm_cxx_trampoline_entry_15, thm_cxx_trampoline_entry_16, thm_cxx_trampoline_entry_17,
+    thm_cxx_trampoline_entry_18, thm_cxx_trampoline_entry_19, thm_cxx_trampoline_entry_20,
+    thm_cxx_trampoline_entry_21, thm_cxx_trampoline_entry_22, thm_cxx_trampoline_entry_23,
+    thm_cxx_trampoline_entry_24, thm_cxx_trampoline_entry_25, thm_cxx_trampoline_entry_26,
+    thm_cxx_trampoline_entry_27, thm_cxx_trampoline_entry_28, thm_cxx_trampoline_entry_29,
+    thm_cxx_trampoline_entry_30, thm_cxx_trampoline_entry_31
+};
+static inline thm_cfunc thm_cxx_wrap_callback(thm_cfunc fn) {
+    if (fn == NULL) {
+        return NULL;
+    }
+    for (unsigned int i = 0; i < thm_cxx_callback_used; i++) {
+        if (thm_cxx_callback_slots[i] == fn) {
+            return thm_cxx_trampolines[i];
+        }
+    }
+    if (thm_cxx_callback_used < THM_CXX_CALLBACK_SLOTS) {
+        unsigned int slot = thm_cxx_callback_used++;
+        thm_cxx_callback_slots[slot] = fn;
+        return thm_cxx_trampolines[slot];
+    }
+    return fn;
+}
+#endif
+
+
 /* Clear the error of the current call context. */
 static inline void thm_clear_error(thm_module *m) {
     if (m != NULL && m->api != NULL && THM_ABI_HAS(m->api, clear_error) &&
@@ -382,7 +505,15 @@ static inline thm_value *thm_exception(thm_module *m, const char *exception_name
     return m->api->make_exception(m, exception_name, message);
 }
 
-/* Register a finalizer run when the module is unloaded. */
+/*
+ * Register a finalizer run once when the module is unloaded (either by the
+ * host at shutdown or by thm_module_unload). While the finalizer runs the
+ * module is FINALIZING: thm_error/thm_get_error/thm_clear_error and the
+ * value constructors/inspectors work, but new exports, class definitions and
+ * callbacks are rejected and a recursive unload returns THM_STATUS_ERROR.
+ * Inside the finalizer every handle the module still owns should be released;
+ * remaining owned handles are released by the host afterwards.
+ */
 static inline void thm_set_finalizer(thm_module *m, thm_module_finalizer finalizer) {
     if (m == NULL || m->api == NULL || !THM_ABI_HAS(m->api, set_finalizer) ||
         m->api->set_finalizer == NULL) {
@@ -412,7 +543,7 @@ static inline void thm_function(thm_module *m, const char *name, thm_cfunc fn,
     if (m == NULL || m->api == NULL) {
         return;
     }
-    m->api->export_function(m, name, fn, min_args, max_args);
+    m->api->export_function(m, name, thm_cxx_wrap_callback(fn), min_args, max_args);
 }
 
 /* Append extra Thm source executed in the module environment after exports. */
@@ -462,7 +593,7 @@ static inline void thm_class_method(thm_class *cls, const char *name,
     if (cls == NULL || cls->api == NULL) {
         return;
     }
-    cls->api->class_method(cls, name, fn, min_args, max_args);
+    cls->api->class_method(cls, name, thm_cxx_wrap_callback(fn), min_args, max_args);
 }
 
 /* Add a static method (no receiver). */
@@ -472,7 +603,7 @@ static inline void thm_class_static_method(thm_class *cls, const char *name,
     if (cls == NULL || cls->api == NULL) {
         return;
     }
-    cls->api->class_static_method(cls, name, fn, min_args, max_args);
+    cls->api->class_static_method(cls, name, thm_cxx_wrap_callback(fn), min_args, max_args);
 }
 
 /* Add a class method; `thm_args_receiver` is the class itself. */
@@ -482,7 +613,7 @@ static inline void thm_class_class_method(thm_class *cls, const char *name,
     if (cls == NULL || cls->api == NULL) {
         return;
     }
-    cls->api->class_class_method(cls, name, fn, min_args, max_args);
+    cls->api->class_class_method(cls, name, thm_cxx_wrap_callback(fn), min_args, max_args);
 }
 
 /*
@@ -501,7 +632,8 @@ static inline void thm_class_property(thm_class *cls, const char *name,
     if (cls == NULL || cls->api == NULL) {
         return;
     }
-    cls->api->class_property(cls, name, getter, setter);
+    cls->api->class_property(cls, name, thm_cxx_wrap_callback(getter),
+                             thm_cxx_wrap_callback(setter));
 }
 
 /* Add an attribute on the class object. */
@@ -572,7 +704,13 @@ static inline thm_value *thm_float(thm_module *m, double value) {
     return m->api->value_float(value);
 }
 
-/* Copies `value` as UTF-8 into a Thm string value. NULL is treated as "". */
+/*
+ * Copies the NUL-terminated C string `value` into a Thm string value. NULL is
+ * treated as "". The bytes are expected to be UTF-8; invalid UTF-8 is
+ * preserved as-is (it is not validated or replaced). A C string cannot carry
+ * embedded NUL bytes: use thm_data for arbitrary binary data.
+ * Returns an owned handle, or NULL when the call is rejected (wrong thread).
+ */
 static inline thm_value *thm_string(thm_module *m, const char *value) {
     if (m == NULL || m->api == NULL) {
         return NULL;
@@ -580,7 +718,13 @@ static inline thm_value *thm_string(thm_module *m, const char *value) {
     return m->api->value_string(value);
 }
 
-/* Create a string value from arbitrary bytes (may contain NUL bytes). */
+/*
+ * Create a string value from arbitrary bytes (may contain NUL bytes). `data`
+ * must be non-NULL when `length > 0`; `data == NULL && length == 0` creates the
+ * empty string. The bytes are copied. A length that does not fit the host's
+ * addressable memory / integer type is rejected (NULL, OverflowError recorded).
+ * Returns an owned handle.
+ */
 static inline thm_value *thm_data(thm_module *m, const void *data, size_t length) {
     if (m == NULL || m->api == NULL || !THM_ABI_HAS(m->api, value_data) ||
         m->api->value_data == NULL) {
@@ -589,7 +733,13 @@ static inline thm_value *thm_data(thm_module *m, const void *data, size_t length
     return m->api->value_data(data, length);
 }
 
-/* Bytes of a string value and its length in bytes; NULL when not a string. */
+/*
+ * Bytes of a string value and its length in bytes; NULL when not a string.
+ * The returned pointer is borrowed from the host and valid while the handle
+ * is alive and the value is not mutated (e.g. list_append on a list value does
+ * not move string storage). *length is set to 0 on failure. An empty string
+ * returns a valid non-NULL pointer with length 0.
+ */
 static inline const void *thm_bytes(thm_module *m, const thm_value *value,
                                     size_t *length) {
     if (length != NULL) {
@@ -675,7 +825,9 @@ static inline thm_value *thm_dict_get_item(thm_module *m, thm_value *dict,
 
 /*
  * Build a tuple from `count` handles (NULL elements become none). `items`
- * may be NULL when `count == 0`.
+ * may be NULL when `count == 0`; an invalid or released element fails the
+ * call (NULL, no error recorded). Elements are copied; the handles stay owned
+ * by the caller.
  */
 static inline thm_value *thm_tuple(thm_module *m, int count,
                                    const thm_value **items) {
@@ -697,8 +849,8 @@ static inline int thm_kind_of(thm_module *m, const thm_value *value) {
 
 /*
  * Type queries. The `ok` out-parameter (may be NULL) is set to 1 on success
- * and 0 on a type mismatch or invalid handle; the returned value is then
- * the zero value.
+ * and 0 on a type mismatch, invalid handle or wrong thread; the returned
+ * value is then the zero value (0, 0.0, NULL).
  */
 
 static inline long long thm_as_int(thm_module *m, const thm_value *value,
@@ -735,8 +887,11 @@ static inline int thm_as_bool(thm_module *m, const thm_value *value,
 }
 
 /*
- * Borrowed pointer to the string's UTF-8 bytes (NUL terminated), valid while
- * the handle is alive. Returns NULL when `value` is not a string.
+ * Borrowed pointer to the string's bytes (NUL terminated, UTF-8 for text
+ * strings; binary data from thm_data is returned verbatim and may contain NUL
+ * bytes - use thm_bytes to get its length). Valid while the handle is alive and
+ * the value is not mutated; do not free. Returns NULL when `value` is not a
+ * string or on a wrong thread; *ok is then 0.
  */
 static inline const char *thm_as_string(thm_module *m,
                                         const thm_value *value, int *ok) {
@@ -750,7 +905,8 @@ static inline const char *thm_as_string(thm_module *m,
 }
 
 /* Textual representation (`repr`), borrowed from the host (valid for the
- * lifetime of the value). Returns NULL when unsupported. */
+ * lifetime of the value handle). The host keeps its own copy; do not free it.
+ * Returns NULL for an invalid/released handle or on a wrong thread. */
 static inline const char *thm_repr(thm_module *m, const thm_value *value) {
     if (m == NULL || m->api == NULL || !THM_ABI_HAS(m->api, value_repr) ||
         m->api->value_repr == NULL) {
@@ -759,7 +915,8 @@ static inline const char *thm_repr(thm_module *m, const thm_value *value) {
     return m->api->value_repr(value);
 }
 
-/* Thm type name ("int", "str", class name for instances, ...), borrowed. */
+/* Thm type name ("int", "str", class name for instances, ...), borrowed from
+ * the host (valid for the lifetime of the value handle). Do not free it. */
 static inline const char *thm_type_name(thm_module *m, const thm_value *value) {
     if (m == NULL || m->api == NULL || !THM_ABI_HAS(m->api, value_type_name) ||
         m->api->value_type_name == NULL) {
@@ -782,7 +939,8 @@ static inline int thm_compare(thm_module *m, const thm_value *left,
     return m->api->value_compare(left, right);
 }
 
-/* List handle for a list value, or NULL when not a list. */
+/* Owned value handle for a list value (may be the same value), or NULL when
+ * not a list or on a wrong thread. Release it like any other handle. */
 static inline thm_value *thm_as_list(thm_module *m, const thm_value *value) {
     if (m == NULL || m->api == NULL || !THM_ABI_HAS(m->api, value_as_list) ||
         m->api->value_as_list == NULL) {
@@ -791,7 +949,7 @@ static inline thm_value *thm_as_list(thm_module *m, const thm_value *value) {
     return m->api->value_as_list(value);
 }
 
-/* Dict handle for a dict value, or NULL when not a dict. */
+/* Owned value handle for a dict value, or NULL when not a dict. */
 static inline thm_value *thm_as_dict(thm_module *m, const thm_value *value) {
     if (m == NULL || m->api == NULL || !THM_ABI_HAS(m->api, value_as_dict) ||
         m->api->value_as_dict == NULL) {
@@ -925,6 +1083,21 @@ static inline const char *thm_arg_string(thm_module *m, thm_args *args,
         *ok = local_ok;
     }
     return local_ok ? value : NULL;
+}
+
+/*
+ * Run the finalizer (at most once) and fully unload the module: its exports are
+ * dropped, value handles it still owns are released, and the shared library is
+ * closed. Returns THM_STATUS_OK, THM_STATUS_ERROR for a recursive call from
+ * the finalizer, THM_STATUS_INVALID_ARGUMENT for an unknown, already-unloaded
+ * or stale handle.
+ */
+static inline int thm_module_unload(thm_module *m) {
+    if (m == NULL || m->api == NULL || !THM_ABI_HAS(m->api, module_unload) ||
+        m->api->module_unload == NULL) {
+        return THM_STATUS_INVALID_ARGUMENT;
+    }
+    return m->api->module_unload(m);
 }
 
 /* ---- entry point macros -------------------------------------------------- */

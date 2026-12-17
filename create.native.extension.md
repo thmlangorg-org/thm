@@ -357,8 +357,17 @@ error on the current call, so:
 
 If a callback returns `NULL`, or throws a Nim exception, the host converts that
 into a Thm exception raised in the calling Thm code. A Nim exception is caught
-at the C boundary and never unwinds into C/C++. A callback that returns `NULL`
-without setting an error raises a `RuntimeError`.
+at the C boundary and never unwinds into C/C++. A C++ exception thrown by a
+callback registered through the inline helpers of a `.cpp` module is caught by
+the header's trampoline and converted into a `RuntimeError`. A callback that
+returns `NULL` without setting an error raises a `RuntimeError` (or reports an
+error recorded earlier in the same call by a nested API call).
+
+Void-returning API functions (`thm_export`, `thm_function`, class
+registration, `thm_set_finalizer`, ...) have no return value; they report
+failure through the module's current error context (readable with
+`thm_get_error`) instead of discarding it silently. Invalid handles and null
+required arguments record a `ValueError` in that context.
 
 ### Handles
 
@@ -367,15 +376,36 @@ and validated by the host before use. Null handles are accepted only where
 documented; an unknown, foreign or released handle is rejected with an error
 (`NULL` or `THM_STATUS_INVALID_ARGUMENT`) and never dereferenced.
 
-Value handles are reference counted:
+Value handles are reference counted. Every handle returned by the API owns one
+reference for the calling module (or the host):
 
-- `thm_value_retain(m, handle)` takes an extra reference.
+- **Owned results** — constructors (`thm_int`, `thm_string`, `thm_data`, ...)
+  and accessors (`thm_args_at`, `thm_args_receiver`, `thm_args_keyword_value`,
+  `thm_class_as_value`, `thm_list_get`, `thm_dict_get`, `thm_as_list`, ...)
+  return an owned handle. Release it with `thm_value_release`, or return it
+  from the callback (see below).
+- **Callback return** — a handle returned from a callback is **transferred** to
+  the host: the callback must not release it. The host consumes that reference
+  once it has read the value.
+- **Copying into storage** — `thm_export`, `thm_class_attr`, `thm_list_append`,
+  `thm_list_set`, `thm_dict_set` and `thm_tuple` copy the Thm value; the handle
+  stays owned by the caller and must still be released.
+- `thm_value_retain(m, handle)` takes an extra reference on the same handle.
 - `thm_value_release(m, handle)` drops one. When the count reaches zero the
   handle is released and any later use is rejected. Double release is rejected
-  safely with `THM_STATUS_INVALID_ARGUMENT`.
-- Handles created by a module and not retained by native code are released
-  when the module is unloaded.
+  safely with `THM_STATUS_INVALID_ARGUMENT`. A released handle is removed from
+  the owning module's bookkeeping, so unload never double-releases it.
+- Handles created by a module and not released by native code are released
+  when the module is fully unloaded. A handle explicitly retained by native
+  code keeps its extra reference across unload.
 - Values reachable from Thm stay valid for as long as Thm can reach them.
+
+Borrowed pointers: `thm_as_string`, `thm_bytes`, `thm_repr`,
+`thm_type_name`, `thm_args_keyword_name` and `thm_get_error` return pointers
+owned by the host; do not free them. String pointers stay valid while their
+handle is alive (error/repr/type-name strings live for the process lifetime).
+Binary data from `thm_data` may contain NUL bytes: use `thm_bytes` for the
+length and the full contents; `thm_as_string` only gives a NUL-terminated view.
 
 Containers return status codes (`THM_STATUS_OK` or a `THM_STATUS_*` error) and
 accept negative list indexes (counted from the end), matching Thm semantics.
@@ -384,12 +414,15 @@ accept negative list indexes (counted from the end), matching Thm semantics.
 
 ### Threading
 
-The Thm runtime and this ABI are **single-threaded**. All ABI calls, callbacks
-and module loads must happen on the thread that imported the module. Calls
-from any other thread are rejected: functions returning a handle return `NULL`,
-functions returning `int` return `THM_STATUS_ERROR` and record a
-`RuntimeError`, and shared state is not touched. Native code must not call
-back into Thm from another thread.
+The Thm runtime and this ABI are **single-threaded**. The first thread that
+imports a module is the host-wide owner thread; all ABI calls, callbacks and
+module loads must happen on it. Every exported entry point (including the
+module-less value, argument and class functions) validates the calling thread
+before touching shared state. Calls from any other thread are rejected:
+functions returning a handle return `NULL`, functions returning `int` return
+`THM_STATUS_ERROR` (or `THM_STATUS_INVALID_ARGUMENT` for functions that reject
+invalid arguments first), `ok` out-parameters are set to 0, and no shared state
+is touched. Native code must not call back into Thm from another thread.
 
 ## Registering classes and type aliases
 
@@ -436,11 +469,27 @@ per-instance native state.
 ## Module lifecycle and unloading
 
 A module can register a finalizer with `thm_set_finalizer(m, callback)`. The
-finalizer is called once when the module is unloaded (for example through
-`unloadAllNativeModules` at runtime shutdown), before the library is closed.
-A module may also call `thm_module_unload(m)` to run its finalizer itself.
-Libraries and handles stay valid for the process lifetime; Thm does not unload
-a library while callbacks or values from it are still imported and in use.
+finalizer is called at most once when the module is unloaded (for example
+through `unloadAllNativeModules` at runtime shutdown), before the library is
+closed. A module may also call `thm_module_unload(m)`, which runs the finalizer
+and then **fully unloads** the module: exports are dropped, value handles the
+module still owns are released, class handles are invalidated and the shared
+library is closed.
+
+Lifecycle states: `INITIALIZING` (`thm_module_init` runs), `ACTIVE`,
+`FINALIZING` (the finalizer runs), `UNLOADED`. While finalizing, error/context
+and value inspector APIs stay available so the finalizer can release what it
+owns, but new exports, class definitions, callback registrations and a
+recursive `thm_module_unload` are rejected (recursive unload returns
+`THM_STATUS_ERROR` and records a `RuntimeError`). After unload the module
+handle and its class handles are stale: every API call with them returns the
+documented failure value without dereferencing them, and calling a callback
+registered by the unloaded module raises a `RuntimeError` before entering the
+closed library.
+
+A failed `thm_module_init` follows the same cleanup path: finalizer (if
+registered), owned handles, exports, class handles, the registry entry and the
+library handle are all released exactly once.
 
 ## Windows and macOS
 

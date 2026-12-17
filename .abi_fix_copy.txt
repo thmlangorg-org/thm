@@ -1,0 +1,423 @@
+THM Native ABI 2.0 — BUG FIX & HARDENING PLAN
+================================================
+
+Scope
+-----
+This report is based on source inspection of:
+- src/modules/native_abi.nim
+- thm.h
+- tests/test_native_abi.nim
+- create.native.extension.md
+
+The items below distinguish confirmed source-level defects from hardening work.
+The test suite was not executed as part of this review. Do not treat every
+hardening item as a reproduced runtime failure.
+
+PRIORITY 0 — FIX BEFORE SHIPPING ABI 2.0
+========================================
+
+1. FEATURE BIT DEFINITIONS DO NOT MATCH (CONFIRMED)
+---------------------------------------------------
+Files:
+- src/modules/native_abi.nim, THM_FEATURE_* constants near the top
+- thm.h, THM_FEATURE_* macros in the feature-bit section
+
+Current Nim values:
+  BASE             = 1
+  ERROR_CONTEXT    = 2
+  VALUE_LIFECYCLE  = 4
+  CONTAINERS       = 8
+  BYTES            = 16
+  FINALIZER        = 32
+
+Current C header values:
+  ERROR_CONTEXT    = 1
+  HANDLE_REFS      = 2
+  CONTAINERS       = 4
+  COMPARE          = 8
+  EXCEPTIONS       = 16
+  BINARY_DATA      = 32
+  FINALIZER        = 64
+
+Problem:
+The runtime publishes `features: THM_FEATURE_ALL`, but the names and bit
+positions advertised to C modules do not describe the same capabilities.
+A C extension can therefore make an incorrect capability decision.
+
+Required fix:
+- Define one authoritative feature-bit table and mirror it exactly in Nim and
+  thm.h.
+- Keep each existing public feature name's meaning stable once released.
+- If the intended feature set includes COMPARE, EXCEPTIONS, HANDLE_REFS and
+  BINARY_DATA, expose those exact capabilities in Nim too.
+- If BASE is intended as a capability, define it in thm.h as well; otherwise
+  remove it from the published mask.
+- Recalculate THM_FEATURE_ALL from the exact same bit assignments.
+- Add a test that checks every public bit value and the complete mask against
+  the C header (for example, compile a tiny C probe in CI or maintain a test
+  fixture generated from the header).
+
+Acceptance criteria:
+- Every feature macro has the same numeric value in C and Nim.
+- `api->features` contains only capabilities actually implemented.
+- A test fails if either side changes a bit independently.
+
+2. MODULE HANDLE VALIDATION IS NOT IMPLEMENTED AS DOCUMENTED (CONFIRMED)
+------------------------------------------------------------------------
+Files:
+- src/modules/native_abi.nim: liveModulePtrs, newModulePtr(), moduleOf()
+- thm.h: Handles, errors and threading contract
+
+Current behavior:
+- `newModulePtr()` appends module pointers to `liveModulePtrs`.
+- `moduleOf()` checks only `m == nil` and `m.host == nil`, then casts `m.host`
+  directly to `ThmModuleBuilder`.
+- `moduleOf()` does not check `liveModulePtrs` or `liveBuilders`.
+
+Problem:
+The header promises opaque handles are validated against a registry before
+use. The module-handle implementation does not fulfill that promise. An
+unknown, stale, or forged pointer may be dereferenced before it is validated.
+
+Required fix:
+- Validate a module pointer against a live registry before reading `m.host`.
+- Prefer a registry keyed by the opaque pointer value; do not dereference the
+  candidate pointer until membership is confirmed.
+- Track module lifecycle states explicitly: INITIALIZING, ACTIVE,
+  FINALIZING, UNLOADED (or an equivalent enum).
+- Reject API calls for FINALIZING/UNLOADED modules, except the explicitly
+  permitted finalizer operations.
+- Remove or invalidate the module pointer from the live registry during
+  teardown, and define when its allocation is freed.
+- Apply equivalent registry validation to class handles; `classOf()` already
+  checks classSlots, but stale class pointer allocation/lifetime still needs
+  a defined cleanup policy.
+
+Acceptance criteria:
+- Null, unknown, stale and already-unloaded module handles return a defined
+  error without dereferencing arbitrary memory.
+- Tests cover invalid handles and use-after-unload attempts.
+
+3. THREAD POLICY IS NOT CONSISTENTLY ENFORCED (CONFIRMED GAP)
+------------------------------------------------------------
+Files:
+- src/modules/native_abi.nim: abiBody, abiVoid, abiBodyNoModule
+- API functions that use those templates
+- thm.h: single-threaded runtime contract
+
+Current behavior:
+- `abiBody(m, ...)` checks `threadMatches(builder)` when a module handle is
+  supplied.
+- `abiVoid` catches exceptions but does not itself check the owner thread.
+- `abiBodyNoModule` catches exceptions but does not itself check the owner
+  thread.
+- Many exported functions that do not receive a module handle access shared
+  global registries such as valueSlots, liveArgs and classSlots.
+
+Problem:
+The header says all ABI calls from a non-importing thread are rejected and
+shared state is not touched. The module-less entry points do not establish
+that guarantee themselves.
+
+Required fix:
+- Establish a host-wide runtime owner-thread identity, not only a
+  per-module check.
+- Make every exported API entry point validate the calling thread before
+  touching shared state, including void and module-less functions.
+- For module-less calls, resolve ownership from a validated handle or use the
+  host-wide owner thread; do not assume there is always a current module.
+- On a wrong-thread call, return the documented failure value and record an
+  error where a valid module/call context is available.
+- Ensure the validation path itself does not access unsynchronized mutable
+  registries from the wrong thread.
+- Add tests for representative module APIs, value APIs, args APIs and class
+  APIs called from a worker thread.
+
+Acceptance criteria:
+- No exported API touches mutable ABI state on a disallowed thread.
+- C header behavior and actual return values agree for each return type.
+
+PRIORITY 1 — OWNERSHIP, ERROR HANDLING AND UNLOAD SAFETY
+========================================================
+
+4. DEFINE AND TEST VALUE-HANDLE OWNERSHIP / REFERENCE COUNTING
+--------------------------------------------------------------
+Files:
+- src/modules/native_abi.nim: ValueSlot, newValueHandle(), apiValueRetain(),
+  apiValueRelease(), dispatchNative(), unloadModule()
+- thm.h: Handles, errors and threading contract
+
+Current implementation facts:
+- newValueHandle() creates a slot with refs = 1 and records it in the
+  creating module's ownedHandles list when an owner is available.
+- retain() increments refs.
+- release() decrements refs and removes the slot when refs reaches zero.
+- unloadModule() decrements one reference for each still-live handle in the
+  module's ownedHandles list.
+- dispatchNative() validates the callback's returned handle, but does not
+  consume/release that returned handle itself.
+- args_at(), args_receiver() and args_keyword_value() create handles too.
+
+Problem / risk:
+The ownership contract is not sufficiently explicit for extension authors.
+In particular, it is unclear which references are borrowed, which are owned,
+when callback-return handles transfer to the host, and what a module must
+release. This can cause leaks or premature release if host and extension
+assumptions differ.
+
+Required fix:
+- Write a precise ownership table for every API returning thm_value*.
+- Define callback return semantics explicitly: whether the returned reference
+  is transferred to the host or borrowed. Implement exactly that rule.
+- Define args_at / args_receiver / args_keyword_value results as borrowed or
+  owned handles; ensure the implementation and header agree.
+- Define whether export_value retains the value, copies the value, or stores
+  an independent host reference.
+- Define how a retained handle behaves across module unload.
+- Make release idempotency policy match the header. Current header says
+  releasing an already-released handle is an error; tests must verify it.
+- Add counters/tests for handle creation, retain, release, callback return,
+  argument access and module unload.
+- Ensure a handle is removed from owner bookkeeping safely when it is
+  explicitly released, or tolerate stale bookkeeping without double-release.
+
+Important:
+Do not blindly auto-release callback return values or args handles. First
+choose and document a consistent ownership-transfer contract, then implement
+it and test it. A wrong automatic release can introduce use-after-free.
+
+Acceptance criteria:
+- Repeated native calls do not cause unbounded handle growth when extensions
+  follow the documented contract.
+- No valid returned value is released before the interpreter consumes it.
+- Retain/release and unload behavior is deterministic and tested.
+
+5. VOID API FUNCTIONS MUST REPORT INTERNAL FAILURES (CONFIRMED GAP)
+-------------------------------------------------------------------
+Files:
+- src/modules/native_abi.nim: abiVoid template and all void-returning APIs
+
+Current behavior:
+`abiVoid` catches every Nim Exception and discards it. This can hide internal
+failures in set_error, export_value, export_function, class registration,
+finalizer registration and related calls.
+
+Required fix:
+- Replace silent discard with a safe error-recording path whenever a valid
+  module context can be identified.
+- For invalid handles, do not dereference the handle merely to report the
+  error; use a host-level diagnostic path if appropriate.
+- Ensure no Nim exception crosses the C ABI boundary.
+- Document that void APIs report failure through the module's current error
+  context, or change them to return status codes in a future ABI-breaking
+  release. Do not change existing function signatures in ABI 2.0.
+- Add tests that trigger invalid arguments and internal exceptions in
+  representative void APIs and verify the error is observable.
+
+6. MODULE UNLOAD / FINALIZER STATE MACHINE NEEDS HARDENING
+---------------------------------------------------------
+Files:
+- src/modules/native_abi.nim: runFinalizer(), unloadModule(), apiModuleUnload(),
+  dispatchNative(), NativeCallbackContext
+- src/loader/loader.nim: library load/unload call sites
+
+Current behavior:
+- runFinalizer() sets finalized = true before invoking the finalizer.
+- unloadModule() runs the finalizer, sets unloaded = true, releases owned
+  handles, clears exports, then unloads the shared library.
+- apiModuleUnload() invokes runFinalizer(), but does not perform the complete
+  unloadModule() sequence.
+- Callback contexts retain native function pointers associated with the
+  loaded library.
+
+Risks to address:
+- A finalizer may re-enter API functions or attempt another unload.
+- The module may be marked finalized but remain otherwise active.
+- An exported class/function/value may remain reachable elsewhere after the
+  shared library is unloaded; a later callback through a function pointer
+  into an unloaded library would be unsafe.
+- The distinction between requesting finalization and fully unloading the
+  library is not obvious from the public API name `module_unload`.
+
+Required fix:
+- Define separate operations for FINALIZE and FULL UNLOAD, or document and
+  implement one unambiguous meaning for module_unload.
+- Set lifecycle state to FINALIZING before calling user finalizer code.
+- Reject recursive unload and reject new callback/API work during teardown,
+  except operations explicitly allowed in the finalizer.
+- Before unloading the shared library, prove no callable function/class
+  reference can still invoke code from it; alternatively keep the library
+  loaded until all dependent references are gone.
+- Clear/invalidate callbacks and class methods safely.
+- Ensure failed module initialization follows the same cleanup path and does
+  not leave live registry entries or loaded libraries behind.
+- Test finalizer exactly-once behavior, reentrant unload, init failure,
+  repeated unload and stale callback invocation.
+
+Acceptance criteria:
+- Finalizer runs at most once.
+- No native function pointer is called after its library is unloaded.
+- Every failed load/init path releases resources exactly once.
+
+7. CLASS HANDLE / CALLBACK LIFETIME
+-----------------------------------
+Files:
+- src/modules/native_abi.nim: apiClassNew(), classOf(), classSlots,
+  liveClassPtrs, makeCallbackObject(), makePropertyCallback()
+
+Required fix:
+- Tie each class handle to a live module lifecycle state.
+- Reject method/property registration after module finalization/unload.
+- Define what happens to class values and instances if the defining module is
+  unloaded.
+- Prevent callbacks into unloaded shared-library code.
+- Add tests for class handles after unload and instances that outlive module
+  references.
+
+8. ERROR CONTEXT AND ERROR STRING LIFETIME
+------------------------------------------
+Files:
+- src/modules/native_abi.nim: CallContext, setErrorRaw(), apiGetError(),
+  internString(), recordException()
+- thm.h: Error reporting documentation
+
+Required fix:
+- Confirm all error writes from void APIs and module-less APIs reach the
+  correct context.
+- Define behavior for nested callbacks and module initialization separately.
+- Ensure error strings returned by get_error remain valid for the exact
+  documented lifetime.
+- `internString()` currently retains strings for process lifetime; document
+  this deliberate lifetime or replace it with a bounded ownership strategy
+  in a compatible way.
+- Add tests for nested errors, clear_error, get_error, errors after callback
+  failure, and ensuring one failed call does not contaminate the next call.
+
+PRIORITY 2 — API CONTRACT AND PORTABILITY
+=========================================
+
+9. ABI STRUCT SIZE / MINOR VERSION VALIDATION
+---------------------------------------------
+Files:
+- thm.h: thm_api.abi_minor, thm_api.size, THM_ABI_HAS
+- src/modules/native_abi.nim: ThmApi and nativeApiInstance
+- src/loader/loader.nim: ABI validation
+
+Required fix / verification:
+- Verify loader checks major and minor version before calling module init.
+- Verify older modules only access fields covered by their compiled struct
+  size and use THM_ABI_HAS(api, field) for appended fields.
+- Confirm `size` always equals the host's actual table size.
+- Add tests for smaller API tables, unsupported minor versions, wrong major
+  versions, missing version symbols and malformed partial version symbols.
+- Do not claim backward compatibility solely because fields were appended;
+  test the exact loader behavior.
+
+10. STRING AND BINARY DATA CONTRACT
+-----------------------------------
+Files:
+- src/modules/native_abi.nim: apiValueString(), apiValueData(),
+  apiValueBytes(), apiValueAsString(), internString()
+- thm.h: string / bytes API declarations and comments
+
+Required fix / verification:
+- Specify UTF-8 requirements for C strings and whether invalid UTF-8 is
+  rejected, replaced or preserved.
+- Specify that C-string APIs cannot represent embedded NUL bytes.
+- Keep arbitrary binary data on pointer + length APIs.
+- Define the lifetime and mutability of pointers returned by value_bytes,
+  value_as_string, repr, type_name and get_error.
+- Verify zero-length data and NULL pointer combinations.
+- Validate length conversion before converting csize_t to Nim int; reject
+  lengths that cannot fit addressable memory or the host integer type.
+- Add tests for empty strings, embedded NUL through binary APIs, zero bytes,
+  large lengths and pointer lifetime expectations.
+
+11. STATUS CODES AND OUTPUT PARAMETERS
+--------------------------------------
+Required fix / verification:
+- For every API returning status, document all possible status values.
+- Initialize output parameters on every failure path (for example `ok`,
+  `length`, output strings and returned handles).
+- Distinguish invalid handle, wrong type, out-of-range index and generic
+  runtime failure consistently.
+- Verify C and Nim enum/constants remain numerically identical.
+- Add tests for NULL output pointers and invalid input combinations.
+
+12. LOADER CLEANUP AND PLATFORM TESTING
+---------------------------------------
+Files:
+- src/loader/loader.nim
+- tests/test_native_abi.nim
+- CI configuration
+
+Required fix / verification:
+- Test load failure, missing entry point, ABI mismatch, init failure,
+  finalizer failure and explicit unload.
+- Verify shared-library handles are closed exactly once.
+- Verify Linux `.so`, Windows `.dll` and macOS `.dylib` naming and symbol
+  lookup behavior.
+- Test both C and C++ extensions. C++ exceptions must never cross the C ABI.
+- Run sanitizer-enabled C extension tests where supported (AddressSanitizer
+  and UndefinedBehaviorSanitizer); use platform-equivalent checks on CI.
+- Add a minimal native extension fixture that exercises every public API
+  family rather than relying only on Nim-side unit tests.
+
+TEST PLAN / RELEASE GATE
+========================
+
+A. Header consistency
+- Compare every THM_ABI_VERSION / THM_ABI_MINOR / status / kind / feature
+  constant between thm.h and native_abi.nim.
+- Compile a C99 and C++ test module against thm.h.
+
+B. Handle tests
+- Create, use, retain and release every value kind supported by the ABI.
+- Verify invalid, stale and double-released handles fail safely.
+- Verify callback return and args handle ownership under repeated calls.
+- Verify module unload does not invalidate a value still promised to be live.
+
+C. Thread tests
+- Call module, value, class and args APIs from the importing thread.
+- Attempt the same operations from another thread and verify rejection before
+  shared state is touched.
+
+D. Error tests
+- Test set_error / clear_error / get_error.
+- Test nested callback errors and Nim exceptions caught at the ABI boundary.
+- Verify void APIs do not silently lose failures.
+
+E. Lifecycle tests
+- Finalizer exactly once.
+- Recursive unload rejected safely.
+- Failed init cleans up all resources.
+- No callback can execute after shared-library unload.
+- Repeated unload is safe and has a documented result.
+
+F. Platform / integration tests
+- Build and load a C extension and a C++ extension.
+- Run on Linux first, then Windows and macOS CI when available.
+- Run the full Nim test suite and native extension integration suite.
+
+IMPLEMENTATION ORDER
+====================
+
+1. Fix and test feature-bit parity.
+2. Add safe module-handle registry validation.
+3. Enforce the owner-thread rule for every exported API entry point.
+4. Finalize and test the value-handle ownership contract.
+5. Replace silent exception discard in void APIs with observable errors.
+6. Implement an explicit module lifecycle state machine and safe unload rules.
+7. Tie class/callback lifetime to module lifetime.
+8. Complete error/string/binary-data contract tests.
+9. Add C/C++ integration fixtures and cross-platform CI.
+10. Update thm.h and create.native.extension.md to match the tested behavior.
+
+RELEASE DECISION
+================
+
+Do not advertise ABI 2.0 as production-stable until Priority 0 and Priority 1
+items pass automated tests. Keep the ABI major version at 2 for compatible
+implementation fixes. If a public struct layout, function signature, or
+existing function meaning must change, treat that as an ABI-breaking change
+and introduce a new major version rather than silently changing ABI 2.0.
