@@ -31,7 +31,9 @@ when isMainModule:
     var path = ""
     var modulePaths: seq[string] = @[]
     var scriptArgs: seq[string] = @[]
+
     var allowNative = true
+
     var index = 1
     var optionsDone = false
     while index <= paramCount():

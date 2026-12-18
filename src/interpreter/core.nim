@@ -3718,7 +3718,9 @@ proc loadModule(self: Interpreter, path: string, moduleName: string,
             self.normalizeError("ImportError", "cannot load module '" & moduleName &
                                 "': " & error.msg, location)
         source = builder.sources.join("\n")
+
     elif not dirExists(path):
+
         try:
             source = readFile(path)
         except CatchableError as error:

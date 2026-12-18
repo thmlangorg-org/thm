@@ -306,12 +306,13 @@ proc resolveFrom*(loader: ModuleLoader, moduleName, directory: string): string =
     for candidate in moduleCandidates(directory, moduleName):
         if fileExists(candidate):
             return absolutePath(candidate)
+
     ## A directory without an initializer is an empty namespace package; its
     ## child modules can still be resolved by a subsequent import.
     let namespaceDirectory = directory / moduleName.replace(".", $DirSep)
     if dirExists(namespaceDirectory):
         return absolutePath(namespaceDirectory)
-    ""
+
 
 proc resolve*(loader: ModuleLoader, moduleName: string,
         directory = ""): string =

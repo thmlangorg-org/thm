@@ -76,6 +76,7 @@ left + right
         expect CatchableError:
             discard runFile(main, [dependency])
 
+
     test "namespace packages resolve child modules without an initializer":
         let root = freshRoot("namespace_package")
         createDir(root / "nout")
@@ -83,6 +84,7 @@ left + right
         let main = root / "main.thm"
         writeFile(main, "from nout import fs\nfs.value\n")
         check runFile(main)[^1].intValue == 42
+
 
     test "repeated imports return the same initialized module":
         let root = freshRoot("cache")
