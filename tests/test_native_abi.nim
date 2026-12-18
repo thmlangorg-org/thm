@@ -42,7 +42,191 @@ proc compileModule(root, name, source, ext = ".c"): string =
     check execShellCmd(command) == 0
     library
 
+proc compileNimModule(root, name, prefix, source: string): string =
+    when not defined(linux):
+        return ""
+    let compiler = findExe("nim")
+    if compiler.len == 0:
+        return ""
+    let repository = parentDir(parentDir(currentSourcePath()))
+    let sourcePath = root / (name & ".nim")
+    let library = root / (name & ".so")
+    writeFile(sourcePath, source)
+    let command = quoteShell(compiler) & " c --app:lib --noMain:on" &
+        " --nimMainPrefix:" & prefix & " --path:" & quoteShell(repository) &
+        " --passC:-I" & quoteShell(headerDir()) & " --out:" &
+        quoteShell(library) & " " & quoteShell(sourcePath)
+    check execShellCmd(command) == 0
+    library
+
+proc compileNimSource(root, prefix, sourcePath: string,
+                      libraryName = "_os.so"): string =
+    when not defined(linux):
+        return ""
+    let compiler = findExe("nim")
+    if compiler.len == 0:
+        return ""
+    let repository = parentDir(parentDir(currentSourcePath()))
+    let library = root / libraryName
+    let command = quoteShell(compiler) & " c --app:lib --noMain:on" &
+        " --nimMainPrefix:" & prefix & " --path:" & quoteShell(repository) &
+        " --passC:-I" & quoteShell(headerDir()) & " --out:" &
+        quoteShell(library) & " " & quoteShell(sourcePath)
+    check execShellCmd(command) == 0
+    library
+
 suite "Native ABI":
+    test "Nim native module initializes its runtime before callbacks":
+        when defined(linux):
+            let root = freshRoot("nim_runtime")
+            let source = """
+import src/ABI/thm_abi
+
+{.emit: "void nativeTestNimMain(void);".}
+proc nativeTestNimMain() {.cdecl, importc, nodecl.}
+
+proc greet(module: ptr ThmModule, args: ptr ThmArgs): ptr ThmValue {.cdecl.} =
+  var ok: cint = 0
+  let name = thmArgString(module, args, 0, addr ok)
+  if ok == 0:
+    thmError(module, "TypeError", "greet expects a string")
+    return nil
+  let message = "Hello, " & $name
+  thmString(module, message.cstring)
+
+proc thmModuleInit(module: ptr ThmModule): cint
+    {.exportc: "thm_module_init", cdecl, dynlib.} =
+  nativeTestNimMain()
+  thmFunction(module, "greet", greet, 1, 1)
+  0
+"""
+            let library = compileNimModule(root, "nim_runtime_mod",
+                "nativeTest", source)
+            if library.len == 0:
+                skip()
+            else:
+                let main = root / "main.thm"
+                writeFile(main, """
+import nim_runtime_mod
+nim_runtime_mod.greet("Thm")
+""")
+                check runFile(main, allowNative = true)[^1].stringValue ==
+                    "Hello, Thm"
+
+    test "Nim OS module exposes filesystem, path and environment helpers":
+        when defined(linux):
+            let root = freshRoot("nim_os")
+            let repository = parentDir(parentDir(currentSourcePath()))
+            let library = compileNimSource(root, "thmOs",
+                repository / "src" / "native" / "os_api.nim")
+            if library.len == 0:
+                skip()
+            else:
+                let work = root / "work"
+                createDir(work)
+                let quotedWork = "\"" & work.replace("\\", "\\\\")
+                    .replace("\"", "\\\"") & "\""
+                let main = root / "main.thm"
+                writeFile(main, "import _os\nbase = " & quotedWork & "\n" & """
+_os.makedirs(_os.join(base, "a", "b"))
+created = _os.isdir(_os.join(base, "a", "b"))
+listed = _os.listdir(base)
+walked = _os.walk(base)
+parts = _os.splitext("archive.tar.gz")
+_os.setenv("THM_OS_ABI_TEST", "working")
+env_value = _os.getenv("THM_OS_ABI_TEST")
+_os.unsetenv("THM_OS_ABI_TEST")
+_os.rename(_os.join(base, "a", "b"), _os.join(base, "a", "c"))
+renamed = _os.isdir(_os.join(base, "a", "c"))
+_os.chmod(base, 448)
+stat_size = _os.stat(base)["st_size"]
+stat_mode = _os.stat(base)["st_mode"]
+nonempty_blocked = false
+try do {
+    _os.rmdir(_os.join(base, "a"))
+} except OSError do {
+    nonempty_blocked = true
+}
+_os.rmdir(_os.join(base, "a", "c"))
+_os.rmdir(_os.join(base, "a"))
+[created, len(listed), len(walked), parts[0], parts[1], env_value, renamed, stat_size >= 0, nonempty_blocked, (stat_mode & 511) == 448]
+""")
+                let result = runFile(main, modulePaths = [root],
+                    allowNative = true)[^1]
+                check result.listValue[0].boolValue
+                check result.listValue[1].intValue == 1
+                check result.listValue[2].intValue == 3
+                check result.listValue[3].stringValue == "archive.tar"
+                check result.listValue[4].stringValue == ".gz"
+                check result.listValue[5].stringValue == "working"
+                check result.listValue[6].boolValue
+                check result.listValue[7].boolValue
+                check result.listValue[8].boolValue
+                check result.listValue[9].boolValue
+
+    test "socket module supports loopback TCP and owned Unix sockets":
+        when defined(linux):
+            let root = freshRoot("nim_socket")
+            let repository = parentDir(parentDir(currentSourcePath()))
+            let library = compileNimSource(root, "thmSocket",
+                repository / "src" / "native" / "socket.nim", "socket.so")
+            if library.len == 0:
+                skip()
+            else:
+                let work = root / "work"
+                createDir(work)
+                let unixPath = work / "local.sock"
+                let quotedUnixPath = "\"" & unixPath.replace("\\", "\\\\")
+                    .replace("\"", "\\\"") & "\""
+                let main = root / "main.thm"
+                writeFile(main, """
+import socket
+server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+socket.bind(server, "127.0.0.1", 0)
+socket.listen(server, 2)
+endpoint = socket.getsockname(server)
+client = socket.socket()
+socket.connect(client, endpoint[0], endpoint[1])
+accepted = socket.accept(server)
+socket.sendall(client, bytes("ping"))
+received = socket.recv(accepted[0], 4)
+tcp_ok = received == bytes("ping") and accepted[1] == "127.0.0.1"
+socket.close(client)
+socket.close(accepted[0])
+socket.close(server)
+
+unix_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+socket.bind(unix_server, """ & quotedUnixPath & """)
+socket.listen(unix_server, 1)
+unix_client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+socket.connect(unix_client, """ & quotedUnixPath & """)
+unix_accepted = socket.accept(unix_server)
+socket.sendall(unix_client, bytes("local"))
+unix_received = socket.recv(unix_accepted[0], 5)
+unix_ok = unix_received == bytes("local")
+socket.close(unix_client)
+socket.close(unix_accepted[0])
+socket.close(unix_server)
+
+blocked_socket = socket.socket()
+remote_blocked = false
+try do {
+    socket.connect(blocked_socket, "192.0.2.1", 80)
+} except OSError do {
+    remote_blocked = true
+}
+socket.close(blocked_socket)
+[tcp_ok, unix_ok, remote_blocked, endpoint[1] > 0]
+""")
+                let result = runFile(main, modulePaths = [root],
+                    allowNative = true)[^1]
+                check result.listValue[0].boolValue
+                check result.listValue[1].boolValue
+                check result.listValue[2].boolValue
+                check result.listValue[3].boolValue
+                if fileExists(unixPath):
+                    removeFile(unixPath)
+
     test "C module exports functions, classes, properties and values":
         when defined(linux):
             let root = freshRoot("cmodule")

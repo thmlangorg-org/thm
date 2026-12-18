@@ -2,6 +2,8 @@ import ../ABI/thm_abi
 
 import os
 
+{.emit: "void thmFsNimMain(void);".}
+proc thmFsNimMain() {.cdecl, importc, nodecl.}
 
 proc read_file(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
 
@@ -147,15 +149,172 @@ proc get_file_size(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
         return nil
 
 
+proc read_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
+    let count = thmArgsCount(m,args)
+    if count != 3 :
+        var gived = cstring("read_buffer expected 3 argument but " & $count & " given")
+        thmError(m,"ValueError",gived)
+        return nil
+
+    var ok:cint = 0
+
+    let filePath = thmArgString(m,args,0,addr ok)
+    if ok == 0:
+        thmError(m, "TypeError", "path must be a string")
+        return nil
+    ok = 0
+    let path = $filePath
+    if path.len == 0:
+        thmError(m,"ValueError","file path is empty")
+        return nil
+    if not fileExists(path):
+        let msg = cstring(path & " is not found")
+        thmError(m,"NotFoundError",msg)
+        return nil
+
+    let offset = thmArgInt(m,args,1, addr ok)
+
+    if ok == 0:
+        thmError(m, "TypeError", "offset must be an integer")
+        return nil
+
+    let length = thmArgInt(m,args,2, addr ok)
+
+    if ok == 0:
+        thmError(m, "TypeError", "length must be an integer")
+        return nil
+
+    if offset < 0 or length < 0:
+        thmError(m, "ValueError", "offset and length must be non-negative")
+        return nil
+    if length > clonglong(high(int)):
+        thmError(m, "ValueError", "length is too large")
+        return nil
+
+    try:
+        let file = open(path,fmRead)
+        defer : file.close()
+
+        file.setFilePos(offset)
+
+        var buffer: seq[byte]
+        buffer.setLen(int(length))
+
+        let bytesRead =
+            if buffer.len == 0: 0
+            else: file.readBytes(buffer, 0, buffer.len)
+
+        if bytesRead < buffer.len:
+            buffer.setLen(bytesRead)
+
+        let data = if buffer.len == 0: nil else: addr buffer[0]
+        return thmData(m, data, csize_t(buffer.len))
+    except CatchableError as e :
+        thmError(m,"OsError",cstring(e.msg))
+        return nil
 
 
+proc write_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
+    let count = thmArgsCount(m, args)
+    if count != 3:
+        thmError(m, "ValueError",
+            cstring("write_buffer expected 3 arguments but " & $count & " given"))
+        return nil
+
+    var ok: cint = 0
+    let filePath = thmArgString(m, args, 0, addr ok)
+    if ok == 0:
+        thmError(m, "TypeError", "path must be a string")
+        return nil
+    let path = $filePath
+    if path.len == 0:
+        thmError(m, "ValueError", "file path is empty")
+        return nil
+
+    let offset = thmArgInt(m, args, 1, addr ok)
+    if ok == 0:
+        thmError(m, "TypeError", "offset must be an integer")
+        return nil
+
+    var bufferLength: csize_t = 0
+    let buffer = thmBytes(m, thmArgsAt(m, args, 2), addr bufferLength)
+    if buffer == nil:
+        thmError(m, "TypeError", "buffer must be a bytes object")
+        return nil
+    if offset < 0:
+        thmError(m, "ValueError", "offset must be non-negative")
+        return nil
+    if bufferLength > csize_t(high(int)):
+        thmError(m, "ValueError", "buffer is too large")
+        return nil
+
+    try:
+        let file = open(path,
+            if fileExists(path): fmReadWriteExisting else: fmWrite)
+        defer: file.close()
+        file.setFilePos(offset)
+        let bytesWritten = file.writeBuffer(buffer, int(bufferLength))
+        if bytesWritten != int(bufferLength):
+            raise newException(IOError, "could not write the entire buffer")
+        return thmNone(m)
+    except CatchableError as e:
+        thmError(m, "OsError", cstring(e.msg))
+        return nil
+
+proc append_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
+    let count = thmArgsCount(m,args)
+    if count != 2 :
+        var gived = cstring("append_buffer expected 2 argument but " & $count & " given")
+        thmError(m,"ValueError",gived)
+        return nil
+
+    var ok:cint = 0
+
+    let filePath = thmArgString(m,args,0,addr ok)
+    if ok == 0:
+        thmError(m, "TypeError", "path must be a string")
+        return nil
+    ok = 0
+    let path = $filePath
+    if path.len == 0:
+        thmError(m,"ValueError","file path is empty")
+        return nil
+    if not fileExists(path):
+        let msg = cstring(path & " not found")
+        thmError(m,"NotFoundError",msg)
+        return nil
+
+    var bufferLength: csize_t = 0
+    let buffer = thmBytes(m, thmArgsAt(m, args, 1), addr bufferLength)
+    if buffer == nil:
+        thmError(m, "TypeError", "buffer must be a bytes object")
+        return nil
+    if bufferLength > csize_t(high(int)):
+        thmError(m, "ValueError", "buffer is too large")
+        return nil
+
+    try:
+        let file = open(path,fmAppend)
+        defer : file.close()
+
+        let bytesWritten = file.writeBuffer(buffer, int(bufferLength))
+        if bytesWritten != int(bufferLength):
+            raise newException(IOError, "could not write the entire buffer")
+
+        return thmNone(m)
+    except CatchableError as e :
+        thmError(m,"OsError",cstring(e.msg))
+        return nil
 
 proc thmModuleInit(module: ptr ThmModule): cint
     {.exportc: "thm_module_init", cdecl, dynlib.} =
+    # This library was built with --noMain:on, so its runtime starts here.
+    thmFsNimMain()
     thmFunction(module,"read_file",read_file,1,1)
     thmFunction(module,"write_file",write_file,2,2)
+    thmFunction(module,"read_buffer",read_buffer,3,3)
+    thmFunction(module,"write_buffer",write_buffer,3,3)
+    thmFunction(module,"append_buffer",append_buffer,2,2)
     thmFunction(module,"append_text",append_text,2,2)
     thmFunction(module,"get_file_size",get_file_size,1,1)
-
-
     

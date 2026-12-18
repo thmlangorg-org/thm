@@ -1,9 +1,136 @@
+# Simple HTTP/1.1 server using the native Thm `socket` module.
+#
+# Build the native module first (from the repository root):
+#   nim c --app:lib --noMain:on --nimMainPrefix:thmSocket \
+#     --passC:-Isrc/ABI --out:nout/socket.so src/native/socket.nim
+#
+# Run:
+#   ./thm --allow-native -I nout test.thm [port]
+#
+# Then try:
+#   curl -i http://127.0.0.1:8080/
+#   curl -i http://127.0.0.1:8080/ping
+#   curl -i "http://127.0.0.1:8080/hello?name=Thm"
+#   curl -i http://127.0.0.1:8080/echo/abc
 
+import sys
+import socket
 
+CRLF = bytes("\r\n")
+CRLFCRLF = bytes("\r\n\r\n")
+SPACE = bytes(" ")
 
+func find_delim(data, delim, start) do {
+    # Index of `delim` inside `data` at or after `start`, or -1.
+    n = len(delim)
+    i = start
+    while i <= len(data) - n do {
+        if data[i:i + n] == delim do {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
 
-write(bytes([0, 65, 255]))
+func make_response(status_line, body) do {
+    head = bytes("HTTP/1.1 " + status_line + "\r\n")
+    head = head + bytes("Content-Type: text/plain; charset=utf-8\r\n")
+    head = head + bytes("Content-Length: " + str(len(body)) + "\r\n")
+    head = head + bytes("Connection: close\r\n")
+    head = head + bytes("Server: thm-socket-http\r\n\r\n")
+    return head + body
+}
 
+func handle_request(req) do {
+    # Request line:  METHOD SP request-target SP HTTP-version CRLF
+    line_end = find_delim(req, CRLF, 0)
+    if line_end < 0 do {
+        return make_response("400 Bad Request", bytes("bad request\n"))
+    }
+    first_space = find_delim(req, SPACE, 0)
+    if first_space < 0 or first_space >= line_end do {
+        return make_response("400 Bad Request", bytes("bad request\n"))
+    }
+    rest_start = first_space + 1
+    second_space = find_delim(req, SPACE, rest_start)
+    if second_space < 0 or second_space > line_end do {
+        return make_response("400 Bad Request", bytes("bad request\n"))
+    }
+    method = req[0:first_space]
+    target = req[rest_start:second_space]
 
+    # Split target into path and optional ?query (bytes kept as text).
+    qmark = find_delim(target, bytes("?"), 0)
+    if qmark >= 0 do {
+        path = target[0:qmark]
+        query = target[qmark + 1:len(target)]
+    } else do {
+        path = target
+        query = bytes("")
+    }
 
+    if path == bytes("/") do {
+        body = bytes("Hello from the Thm HTTP server!\nTry: /ping  /hello?name=World  /echo/abc\n")
+        return make_response("200 OK", body)
+    }
+    if path == bytes("/ping") do {
+        return make_response("200 OK", bytes("pong\n"))
+    }
+    if path == bytes("/hello") do {
+        prefix = bytes("name=")
+        if len(query) >= len(prefix) and query[0:len(prefix)] == prefix do {
+            name = query[len(prefix):len(query)]
+            if len(name) == 0 do {
+                name = bytes("World")
+            }
+            return make_response("200 OK", bytes("Hello, ") + name + bytes("!\n"))
+        }
+        return make_response("200 OK", bytes("Hello, World!\n"))
+    }
+    if len(path) >= 5 and path[0:5] == bytes("/echo") do {
+        body = bytes("method=") + method + bytes(" target=") + target + bytes("\n")
+        return make_response("200 OK", body)
+    }
+    return make_response("404 Not Found", bytes("not found: ") + target + bytes("\n"))
+}
 
+func main() do {
+    port = 8080
+    if len(sys.argv) > 1 do {
+        port = int(sys.argv[1])
+    }
+
+    server = socket.Socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(["127.0.0.1", port])
+    server.listen(16)
+    print("Thm HTTP server listening on http://127.0.0.1:" + str(port) + "/")
+    print("Press Ctrl+C to stop.")
+
+    while true do {
+        accepted = server.accept()
+        conn = accepted[0]
+        try do {
+            request = bytes("")
+            # Read until the end of headers (bounded to avoid runaway memory).
+            while find_delim(request, CRLFCRLF, 0) < 0 and len(request) < 65536 do {
+                chunk = conn.recv(4096)
+                if len(chunk) == 0 do {
+                    break
+                }
+                request = request + chunk
+            }
+            if len(request) > 0 do {
+                response = handle_request(request)
+                conn.sendall(response)
+            }
+        } except OSError do {
+            # Client disconnected early; keep the server alive.
+            pass
+        }
+        conn.close()
+    }
+}
+
+main()

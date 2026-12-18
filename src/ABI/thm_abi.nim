@@ -3,7 +3,8 @@
 ##
 ## Build a module from the repository root with:
 ##
-##   nim c --app:lib --noMain:on --passC:-Isrc/ABI --out:greet.so greet.nim
+##   nim c --app:lib --noMain:on --nimMainPrefix:greet \
+##     --passC:-Isrc/ABI --out:greet.so greet.nim
 ##
 ## This module is intended to be imported by native Nim modules. It supplies
 ## opaque C handles, ABI constants, inline-helper declarations, callback types,

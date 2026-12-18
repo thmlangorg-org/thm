@@ -185,7 +185,9 @@ inside your callback and report them with `thm_error`.
 ```nim
 import src/ABI/thm_abi
 
-# thm_abi.nim exports the ABI 2.0 version symbols automatically.
+# thm_abi.nim exports the ABI 2.1 version symbols automatically.
+{.emit: "void greetNimMain(void);".}
+proc greetNimMain() {.cdecl, importc, nodecl.}
 
 proc answer(module: ptr ThmModule, args: ptr ThmArgs): ptr ThmValue {.cdecl.} =
   discard args
@@ -202,28 +204,102 @@ proc greet(module: ptr ThmModule, args: ptr ThmArgs): ptr ThmValue {.cdecl.} =
 
 proc thmModuleInit(module: ptr ThmModule): cint
     {.exportc: "thm_module_init", cdecl, dynlib.} =
+  greetNimMain()
   thmFunction(module, "answer", answer, 0, 0)
   thmFunction(module, "greet", greet, 1, 1)
   0
-
-# ABI version symbols read by the host before thm_module_init is called.
-{.emit: """
-THM_EXPORT const int thm_abi_version = 2;
-THM_EXPORT const int thm_abi_minor = 0;
-""".}
 ```
 
 Linux build:
 
 ```sh
-nim c --app:lib --noMain:on --passC:-Isrc/ABI --out:greet.so greet.nim
+nim c --app:lib --noMain:on --nimMainPrefix:greet --passC:-Isrc/ABI --out:greet.so greet.nim
 ```
 
 `--app:lib` builds a shared library, `--noMain:on` omits a standalone `main`,
-and `--passC:-Isrc/ABI` lets the generated C code find `thm.h`. In Nim, callbacks
-and the exported entry point use the C calling convention (`cdecl`). Nim
-exceptions are caught by the host's exception boundary and converted to ABI
-errors; still, return `nil` after calling `thmError`.
+`--nimMainPrefix:greet` gives this library a unique Nim runtime initializer,
+which `thmModuleInit` calls before using Nim code, and `--passC:-Isrc/ABI` lets
+the generated C code find `thm.h`. Use a different prefix for each Nim
+extension. In Nim, callbacks and the exported entry point use the C calling
+convention (`cdecl`). Nim exceptions are caught by the host's exception
+boundary and converted to ABI errors; still, return `nil` after calling
+`thmError`.
+
+## Built-in `_os` module
+
+The portable OS extension lives in `src/native/_os.nim`. Nim does not accept a
+module filename beginning with `_`, so build it through the `os_api.nim`
+entrypoint and name the resulting library `_os.so`:
+
+```sh
+mkdir -p nout
+nim c --app:lib --noMain:on --nimMainPrefix:thmOs \
+  --passC:-Isrc/ABI --out:nout/_os.so src/native/os_api.nim
+```
+
+`import _os` exposes `getcwd`, `chdir`, `listdir`, `mkdir`, `makedirs`,
+`remove`/`unlink`, `rmdir`, `rename`, `replace`, `stat`, `walk`, `getsize`,
+`chmod`, `exists`, `isfile`, `isdir`, `getenv`, `setenv`/`putenv`,
+`unsetenv`, and `getpid`. Path helpers are available directly as `join`,
+`basename`, `dirname`, `abspath`, `normpath`, and `splitext`, and with
+`path_`-prefixed aliases. `stat` returns a dictionary of common `st_*` fields;
+`walk` returns entries shaped as `[root, directories, files]`. This is a
+portable common subset, not a drop-in implementation of every CPython `os`
+function or its platform-specific behavior.
+
+## Built-in `socket` module
+
+The native socket extension can be built with:
+
+```sh
+mkdir -p nout
+nim c --app:lib --noMain:on --nimMainPrefix:thmSocket \
+  --passC:-Isrc/ABI --out:nout/socket.so src/native/socket.nim
+```
+
+The module mirrors the Python `socket` API with two naming layers (the
+CPython-style names and Nim/Odin-style `snake_case` aliases):
+
+- **Constants** — `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_UNSPEC`, `SOCK_STREAM`,
+  `SOCK_DGRAM`, `SOCK_RAW`, `IPPROTO_IP`, `IPPROTO_TCP`, `IPPROTO_UDP`,
+  `SOL_SOCKET`, `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_BROADCAST`,
+  `SO_RCVBUF`, `SO_SNDBUF`, `SO_LINGER`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,
+  `SO_ACCEPTCONN`, `SO_TYPE`, `SO_ERROR`, `TCP_NODELAY`, `IPV6_V6ONLY`,
+  `SHUT_RD`, `SHUT_WR`, `SHUT_RDWR`, `MSG_PEEK`, `MSG_NOSIGNAL`, `MSG_DONTWAIT`.
+- **Python-style functions** — `socket`, `bind`, `listen`, `accept`, `connect`,
+  `send`, `sendall`, `recv`, `close`, `shutdown`, `settimeout`, `gettimeout`,
+  `setblocking`, `getblocking`, `fileno`, `setsockopt`, `getsockopt`,
+  `getsockname`, `getpeername`, `create_connection`, `socketpair`, `dup`,
+  `fromfd`, `getaddrinfo`, `inet_aton`, `inet_ntoa`, `inet_pton`, `inet_ntop`,
+  `htons`, `ntohs`, `gethostname`, `getservbyname`, `getservbyport`,
+  `setdefaulttimeout`, `getdefaulttimeout`, `has_ipv6`, plus the aliases
+  `getlocaladdr`/`getpeeraddr`.
+- **snake_case aliases** — `create_socket`, `bind_socket`, `listen_socket`,
+  `accept_connection`, `connect_socket`, `send_data`, `send_all`, `recv_data`,
+  `close_socket`, `get_sock_name`, `get_peer_name`, `shutdown_socket`,
+  `set_timeout`, `get_timeout`, `set_blocking`, `get_blocking`, `file_no`,
+  `set_sock_opt`, `get_sock_opt`, `socket_pair`, `from_fd`, `get_addr_info`,
+  `get_addrinfo`, `inet_a_to_n`, `inet_n_to_a`, `inet_p_to_n`, `inet_n_to_p`,
+  `get_host_name`, `get_serv_by_name`, `get_serv_by_port`,
+  `set_default_timeout`, `get_default_timeout`, `has_i_pv_6`.
+- **Python-style `Socket` class** — defined in Thm source over the native
+  handle functions: `Socket(family, type, proto)`, `bind((host, port))`,
+  `listen(backlog)`, `accept()` (returns `[peer_socket, (host, port)]`),
+  `connect((host, port))`, `send`, `sendall`, `recv`, `close`, `shutdown`,
+  `settimeout`, `gettimeout`, `setblocking`, `getblocking`, `fileno`,
+  `getsockname`, `getpeername`, `setsockopt`, `getsockopt`. The legacy
+  module-function form (`h = socket.socket(); socket.bind(h, ...)`) keeps
+  working and returns integer handles; `accept()` returns
+  `[handle, address, port]`; received payloads are `bytes`. `error`,
+  `timeout`, `gaierror` and `herror` are exposed as `OSError` aliases.
+
+For safety, TCP bind/connect and accepted peers are restricted to literal
+loopback addresses (`127.0.0.1` or `::1`), `getaddrinfo` resolves literal
+loopback names only, and Unix-domain sockets are available on POSIX systems,
+must be under the working or temporary directory, and may only connect to a
+path bound by this module instance. Each send/receive is capped at 1 MiB; only
+stream sockets are supported. This intentionally is not an unrestricted CPython
+`socket` replacement.
 
 ## Verifying the build
 
