@@ -1,0 +1,21 @@
+func add(a:int, b:int):int do {
+    return a + b
+}
+
+name:string = "Thm"
+items = [1, 2, 3]
+person = {"name": "Sobuj", নাম: "সবুজ"}
+
+if isinstance(add(20, 22), int) do {
+    write(name, add(20, 22))
+} else do {
+    write("unexpected")
+}
+
+for item in items do {
+    write(item)
+}
+
+
+
+write(person)

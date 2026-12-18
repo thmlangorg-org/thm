@@ -1,0 +1,4 @@
+from nout import fs
+
+
+fs.write_file("test_fs.thm", "This is a test file.")
