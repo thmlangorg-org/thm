@@ -282,3 +282,12 @@ b = Box(3)
         check noneHover.contents.contains("none")
         let printHover = hoverQuery(analysis, uri, 3, 1)
         check printHover.contents.contains("print")
+
+    test "bytes builtin and byte indexing have inferred types":
+        let root = freshRoot("bytes")
+        let analysis = newAnalysis(@[root])
+        let uri = "file://" & root / "main.thm"
+        let source = "payload = bytes([65])\nitem = payload[0]\n"
+        discard openDocument(analysis, uri, source)
+        check hoverQuery(analysis, uri, 0, 1).contents.contains("bytes")
+        check hoverQuery(analysis, uri, 1, 1).contents.contains("int")

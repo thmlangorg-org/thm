@@ -43,7 +43,7 @@ nim --version
 `thm.h` defines:
 
 - `THM_ABI_VERSION` — the major ABI version (`2`).
-- `THM_ABI_MINOR` — the minor ABI version (`0`).
+- `THM_ABI_MINOR` — the minor ABI version (`1`).
 
 `THM_MODULE_INIT()` exports two symbols along with the entry point:
 
@@ -293,8 +293,9 @@ The header helpers read and create Thm values:
   constructors. `thm_list`, `thm_list_append`, `thm_list_get`, `thm_list_set`,
   `thm_dict`, `thm_dict_set`, `thm_dict_get`, `thm_dict_get_item`,
   `thm_tuple`, `thm_as_list`, `thm_as_dict` — containers.
-- `thm_data` / `thm_bytes` — binary data stored in a string value (bytes may
-  contain NUL).
+- `thm_data` / `thm_bytes` — construct and access distinct `bytes` values
+  (payloads may contain NUL); `thm_bytes` also reads string values for
+  compatibility.
 - `thm_repr`, `thm_type_name`, `thm_compare` — textual representation, Thm
   type name and total ordering.
 - `thm_error(module, "ValueError", "message")` — report a Thm exception. The
@@ -386,8 +387,9 @@ Borrowed pointers: `thm_as_string`, `thm_bytes`, `thm_repr`,
 `thm_type_name`, `thm_args_keyword_name` and `thm_get_error` return pointers
 owned by the host; do not free them. String pointers stay valid while their
 handle is alive (error/repr/type-name strings live for the process lifetime).
-Binary data from `thm_data` may contain NUL bytes: use `thm_bytes` for the
-length and the full contents; `thm_as_string` only gives a NUL-terminated view.
+Binary data from `thm_data` has Thm type `bytes` and may contain NUL bytes: use
+`thm_bytes` for the length and full contents. `thm_as_string` remains available
+for compatibility as a NUL-terminated view of string and bytes values.
 
 Containers return status codes (`THM_STATUS_OK` or a `THM_STATUS_*` error) and
 accept negative list indexes (counted from the end), matching Thm semantics.

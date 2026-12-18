@@ -84,6 +84,7 @@ proc sortKey(value: Value): string =
     of vkInt: "\x10" & align($value.intValue, 24, '0')
     of vkFloat: "\x10" & align(floatRepr(value.floatValue), 24, '0')
     of vkString: "\x20" & value.stringValue
+    of vkBytes: "\x21" & value.bytesValue
     of vkBool: "\x05" & (if value.boolValue: "1" else: "0")
     of vkNone: "\x00"
     else: fail("TypeError", "'<' not supported between instances of '" &
@@ -151,6 +152,9 @@ proc listMethod*(receiver: var Value, name: string,
         of vkString:
             for character in runeStrings(arguments[0].stringValue):
                 extra.add(stringValue(character))
+        of vkBytes:
+            for character in arguments[0].bytesValue:
+                extra.add(intValue(ord(character)))
         of vkDict:
             for key in arguments[0].dictValue.keys:
                 extra.add(originalKeyValue(arguments[0], key))

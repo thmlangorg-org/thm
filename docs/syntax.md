@@ -29,6 +29,7 @@ expression cannot mix the two sets: `১ + ৩` and `1 + 2` are valid, while
 x = 10
 name:string = "Thm"
 items = [1, 2, 3]
+payload = bytes([0, 65, 255])
 person = {"name": "Sobuj", নাম: "সবুজ"}
 person.name
 person["নাম"]
@@ -39,6 +40,11 @@ Dictionary entries may be accessed with brackets or with dot notation.
 `d.name` first checks real dictionary methods (`get`, `keys`, ...) and then
 falls back to the dictionary key `"name"`; a missing key raises `AttributeError`.
 `d["name"]` behaves as before.
+
+`bytes()` creates immutable binary data. It accepts a non-negative length
+(filled with zero bytes), a string (encoded as UTF-8), bytes, or an iterable
+of integers from 0 through 255. Bytes are indexed and iterated as integers;
+slicing, concatenation, and repetition return bytes.
 
 ## Type aliases (`typedef`)
 

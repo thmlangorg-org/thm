@@ -16,7 +16,7 @@ import ../parser/value
 import ../runtime/values
 
 const THM_ABI_VERSION* = 2
-const THM_ABI_MINOR* = 0
+const THM_ABI_MINOR* = 1
 
 # Feature bits reported through `api->features`. This table is authoritative
 # and MUST be mirrored exactly in thm.h (`THM_FEATURE_*` macros);
@@ -61,6 +61,7 @@ const
     THM_KIND_FUNCTION* = 11
     THM_KIND_MODULE* = 12
     THM_KIND_OTHER* = 13
+    THM_KIND_BYTES* = 14
 
 type
     # ---- C ABI types (must match thm.h) ------------------------------------
@@ -320,7 +321,7 @@ proc newValueHandle(value: Value, owner: ThmModuleBuilder = nil): ThmValueHandle
 proc moduleOf(m: ThmModuleHandle): ThmModuleBuilder =
     ## Registry lookup only: the candidate pointer is used as a key and is
     ## never dereferenced unless it is a live module handle.
-    if m == nil or not liveModules.hasKey(m):
+    if not hostThreadMatches() or m == nil or not liveModules.hasKey(m):
         return nil
     let builder = liveModules[m]
     if builder == nil or builder.state == msUnloaded:
@@ -510,6 +511,8 @@ template abiVoid(m: ThmModuleHandle, body: untyped) =
 template abiVoidNoModule(body: untyped) =
     ## Void boundary for functions that do not receive a module handle.
     bindHostThread()
+    if not hostThreadMatches():
+        return
     block:
         try:
             body
@@ -522,6 +525,13 @@ template abiBodyNoModule(body: untyped) =
     ## converts internal failures into a recorded error (no exception crosses
     ## the C boundary).
     bindHostThread()
+    if not hostThreadMatches():
+        result = default(typeof(result))
+        when compiles(ok != nil):
+            if ok != nil: ok[] = 0
+        when compiles(length != nil):
+            if length != nil: length[] = csize_t(0)
+        return
     block:
         try:
             body
@@ -538,6 +548,7 @@ proc valueKindOf(value: Value): cint =
     of vkInt: cint(THM_KIND_INT)
     of vkFloat: cint(THM_KIND_FLOAT)
     of vkString: cint(THM_KIND_STRING)
+    of vkBytes: cint(THM_KIND_BYTES)
     of vkList: cint(THM_KIND_LIST)
     of vkDict: cint(THM_KIND_DICT)
     of vkTuple: cint(THM_KIND_TUPLE)
@@ -564,6 +575,7 @@ proc compareValues(left, right: Value): int =
         if right.floatValue != right.floatValue: return 1
         cmp(left.floatValue, right.floatValue)
     of vkString: cmp(left.stringValue, right.stringValue)
+    of vkBytes: cmp(left.bytesValue, right.bytesValue)
     of vkList:
         let a = left.listValue
         let b = right.listValue
@@ -1103,16 +1115,17 @@ proc apiValueData(data: pointer, length: csize_t): ThmValueHandle {.cdecl.} =
         var text = newString(size)
         if size > 0:
             copyMem(addr text[0], data, size)
-        result = newValueHandle(stringValue(text))
+        result = newValueHandle(bytesValue(text))
 
 proc apiValueBytes(value: ThmValueHandle, length: ptr csize_t): pointer {.cdecl.} =
     abiBodyNoModule:
         result = nil
         if length != nil: length[] = csize_t(0)
         let slot = valueSlot(value)
-        if slot == nil or slot.value.kind != vkString:
+        if slot == nil or slot.value.kind notin {vkString, vkBytes}:
             return
-        let text = slot.value.stringValue
+        let text = if slot.value.kind == vkString: slot.value.stringValue
+                   else: slot.value.bytesValue
         if length != nil: length[] = csize_t(text.len)
         ## Borrowed pointer, valid while the handle is alive. An empty string
         ## still returns a valid (non-NULL) pointer with length 0.
@@ -1132,6 +1145,8 @@ proc apiValueListNew(): ThmValueHandle {.cdecl.} =
         result = newValueHandle(listValue(newSeq[Value]()))
 
 proc apiListAppend(list, item: ThmValueHandle): cint {.cdecl.} =
+    if not hostThreadMatches():
+        return cint(THM_STATUS_INVALID_ARGUMENT)
     abiBodyNoModule:
         result = cint(THM_STATUS_ERROR)
         let listSlot = valueSlot(list)
@@ -1168,6 +1183,8 @@ proc apiListGet(list: ThmValueHandle, index: cint): ThmValueHandle {.cdecl.} =
         result = newValueHandle(items[actual])
 
 proc apiListSet(list: ThmValueHandle, index: cint, item: ThmValueHandle): cint {.cdecl.} =
+    if not hostThreadMatches():
+        return cint(THM_STATUS_INVALID_ARGUMENT)
     abiBodyNoModule:
         result = cint(THM_STATUS_ERROR)
         let listSlot = valueSlot(list)
@@ -1194,6 +1211,8 @@ proc apiValueDictNew(): ThmValueHandle {.cdecl.} =
         result = newValueHandle(dictValue(initOrderedTable[string, Value]()))
 
 proc apiDictSet(dict, key, value: ThmValueHandle): cint {.cdecl.} =
+    if not hostThreadMatches():
+        return cint(THM_STATUS_INVALID_ARGUMENT)
     abiBodyNoModule:
         result = cint(THM_STATUS_ERROR)
         let dictSlot = valueSlot(dict)
@@ -1270,6 +1289,8 @@ proc apiValueTupleNew(count: cint, items: ptr ThmValueHandle): ThmValueHandle {.
         result = newValueHandle(tupleValue(values))
 
 proc apiValueKind(value: ThmValueHandle): cint {.cdecl.} =
+    if not hostThreadMatches():
+        return cint(THM_KIND_OTHER)
     abiBodyNoModule:
         result = cint(THM_KIND_OTHER)
         if value == nil:
@@ -1327,10 +1348,13 @@ proc apiValueAsString(value: ThmValueHandle, ok: ptr cint): cstring {.cdecl.} =
         result = nil
         if ok != nil: ok[] = 0
         let slot = valueSlot(value)
-        if slot == nil or slot.value.kind != vkString: return
+        if slot == nil or slot.value.kind notin {vkString, vkBytes}: return
         if ok != nil: ok[] = 1
         ## Empty strings still return a valid (empty) C string pointer.
-        result = internString(slot.value.stringValue)
+        result = internString(if slot.value.kind == vkString:
+                                  slot.value.stringValue
+                              else:
+                                  slot.value.bytesValue)
 
 proc apiValueRepr(value: ThmValueHandle): cstring {.cdecl.} =
     abiBodyNoModule:
@@ -1368,6 +1392,8 @@ proc apiValueCompare(left, right: ThmValueHandle): cint {.cdecl.} =
         result = cint(compareValues(leftSlot.value, rightSlot.value))
 
 proc apiValueRetain(value: ThmValueHandle): cint {.cdecl.} =
+    if not hostThreadMatches():
+        return cint(THM_STATUS_INVALID_ARGUMENT)
     abiBodyNoModule:
         result = cint(THM_STATUS_ERROR)
         let slot = valueSlot(value)
@@ -1378,6 +1404,8 @@ proc apiValueRetain(value: ThmValueHandle): cint {.cdecl.} =
         result = cint(THM_STATUS_OK)
 
 proc apiValueRelease(value: ThmValueHandle): cint {.cdecl.} =
+    if not hostThreadMatches():
+        return cint(THM_STATUS_INVALID_ARGUMENT)
     abiBodyNoModule:
         result = cint(THM_STATUS_ERROR)
         let slot = valueSlot(value)
@@ -1450,6 +1478,8 @@ proc apiModuleUnloadUnchecked(m: ThmModuleHandle): cint {.cdecl.} =
 
 proc apiModuleUnload(m: ThmModuleHandle): cint {.cdecl.} =
     bindHostThread()
+    if not hostThreadMatches():
+        return cint(THM_STATUS_ERROR)
     if m == nil or not liveModules.hasKey(m):
         return cint(THM_STATUS_INVALID_ARGUMENT)
     let builder = liveModules[m]

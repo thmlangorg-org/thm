@@ -72,6 +72,7 @@ proc typeName*(value: Value): string =
     of vkInt: "int"
     of vkFloat: "float"
     of vkString: "str"
+    of vkBytes: "bytes"
     of vkBool: "bool"
     of vkNone: "none"
     of vkList: "list"
@@ -89,6 +90,7 @@ proc className*(value: Value): string =
     of vkInt: "int"
     of vkFloat: "float"
     of vkString: "str"
+    of vkBytes: "bytes"
     of vkBool: "bool"
     of vkNone: "none"
     of vkList: "list"
@@ -108,6 +110,7 @@ proc truthy*(value: Value): bool =
     of vkInt: value.intValue != 0
     of vkFloat: value.floatValue != 0.0
     of vkString: value.stringValue.len > 0
+    of vkBytes: value.bytesValue.len > 0
     of vkList: value.listValue.len > 0
     of vkDict: value.dictValue.len > 0
     of vkTuple: value.tupleValue.len > 0
@@ -137,6 +140,26 @@ proc quoteString*(text: string): string =
         of '"': result.add("\\\"")
         else: result.add(c)
     result.add('"')
+
+proc bytesRepr(text: string): string =
+    const hex = "0123456789abcdef"
+    result = "b'"
+    for character in text:
+        let value = ord(character)
+        case character
+        of '\\': result.add("\\\\")
+        of '\'': result.add("\\'")
+        of '\t': result.add("\\t")
+        of '\n': result.add("\\n")
+        of '\r': result.add("\\r")
+        else:
+            if value >= 32 and value <= 126:
+                result.add(character)
+            else:
+                result.add("\\x")
+                result.add(hex[value shr 4])
+                result.add(hex[value and 0x0f])
+    result.add('\'')
 
 proc reprImpl(value: Value, seen: var seq[pointer]): string
 
@@ -178,6 +201,7 @@ proc reprImpl(value: Value, seen: var seq[pointer]): string =
     of vkInt: $value.intValue
     of vkFloat: floatRepr(value.floatValue)
     of vkString: quoteString(value.stringValue)
+    of vkBytes: bytesRepr(value.bytesValue)
     of vkBool: (if value.boolValue: "true" else: "false")
     of vkNone: "none"
     of vkList:
@@ -278,6 +302,7 @@ proc valuesEqualSeen(leftValue, rightValue: Value,
     of vkInt: leftValue.intValue == rightValue.intValue
     of vkFloat: leftValue.floatValue == rightValue.floatValue
     of vkString: leftValue.stringValue == rightValue.stringValue
+    of vkBytes: leftValue.bytesValue == rightValue.bytesValue
     of vkBool: leftValue.boolValue == rightValue.boolValue
     of vkNone: true
     of vkList:
@@ -409,6 +434,7 @@ proc hashKey*(value: Value): string =
     of vkBool: (if value.boolValue: "b:t" else: "b:f")
     of vkNone: "n"
     of vkString: "s:" & value.stringValue
+    of vkBytes: "y:" & value.bytesValue
     of vkTuple:
         var parts: seq[string] = @[]
         for item in value.tupleValue:

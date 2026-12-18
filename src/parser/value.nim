@@ -35,7 +35,7 @@ type
     ExprDef* = ref object of RootObj
 
     ValueKind* = enum
-        vkInt, vkFloat, vkString, vkBool, vkNone,
+        vkInt, vkFloat, vkString, vkBytes, vkBool, vkNone,
         vkList, vkDict, vkSet, vkTuple,
         vkFunction, vkNative, vkClass, vkInstance, vkBoundMethod, vkProperty,
         vkModule, vkGenerator
@@ -144,6 +144,8 @@ type
             floatValue*: float
         of vkString:
             stringValue*: string
+        of vkBytes:
+            bytesValue*: string
         of vkBool:
             boolValue*: bool
         of vkNone:
@@ -211,6 +213,8 @@ proc intValue*(value: int): Value = Value(kind: vkInt, intValue: value)
 proc floatValue*(value: float): Value = Value(kind: vkFloat, floatValue: value)
 proc stringValue*(value: string): Value = Value(kind: vkString,
         stringValue: value)
+proc bytesValue*(value: string): Value = Value(kind: vkBytes,
+        bytesValue: value)
 proc boolValue*(value: bool): Value = Value(kind: vkBool, boolValue: value)
 proc noneValue*(): Value = Value(kind: vkNone)
 proc listValue*(values: seq[Value]): Value =

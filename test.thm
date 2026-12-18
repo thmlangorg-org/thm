@@ -1,9 +1,9 @@
-<<<<<<< HEAD
-from nout import fs
 
 
-fs.write_file("test_fs.thm", "This is a test file.")
-=======
 
-write("Hello from Thm")
->>>>>>> f63d6ab937e0f84426674df64703ab6b6ce5b10a
+
+write(bytes([0, 65, 255]))
+
+
+
+

@@ -30,7 +30,7 @@ type
 
 const
     THM_ABI_VERSION* = 2
-    THM_ABI_MINOR* = 0
+    THM_ABI_MINOR* = 1
 
     THM_LEGACY_ABI_SUPPORTED* = 1
 
@@ -69,6 +69,7 @@ const
     THM_KIND_FUNCTION* = 11
     THM_KIND_MODULE* = 12
     THM_KIND_OTHER* = 13
+    THM_KIND_BYTES* = 14
 
 ## These variables export the version symbols required by THM_MODULE_INIT.
 ## They may be imported once by a native module; do not declare them again.

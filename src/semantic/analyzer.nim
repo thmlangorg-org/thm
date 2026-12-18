@@ -14,7 +14,7 @@ import ../loader/loader as thmLoader
 
 type
     TypeKind* = enum
-        tkUnknown, tkNone, tkInt, tkFloat, tkStr, tkBool, tkList, tkDict,
+        tkUnknown, tkNone, tkInt, tkFloat, tkStr, tkBytes, tkBool, tkList, tkDict,
         tkTuple, tkSet, tkFunction, tkClass, tkInstance, tkModule, tkType,
         tkGenerator, tkUnion, tkAny
 
@@ -166,7 +166,7 @@ const keywordWords* = [
 ]
 
 const builtinFunctionNames* = [
-    "print", "write", "দেখাও", "len", "str", "repr", "int", "float", "bool",
+    "print", "write", "দেখাও", "len", "str", "repr", "int", "float", "bool", "bytes",
     "type", "isinstance", "abs", "round", "min", "max", "sum", "sorted",
     "enumerate", "zip", "any", "all", "reversed", "list", "tuple", "set",
     "range", "id", "callable", "hash", "next", "iter", "getattr", "hasattr",
@@ -187,6 +187,7 @@ proc anyType*(): TypeRef = TypeRef(kind: tkAny)
 proc intType*(): TypeRef = TypeRef(kind: tkInt)
 proc floatType*(): TypeRef = TypeRef(kind: tkFloat)
 proc strType*(): TypeRef = TypeRef(kind: tkStr)
+proc bytesType*(): TypeRef = TypeRef(kind: tkBytes)
 proc boolType*(): TypeRef = TypeRef(kind: tkBool)
 proc listType*(element: TypeRef = nil): TypeRef =
     TypeRef(kind: tkList, elementType: if element.isNil: unknownType() else: element)
@@ -233,7 +234,7 @@ proc coalesce(a, b: TypeRef): TypeRef =
     if a.kind == tkAny or b.kind == tkAny: return anyType()
     if a.kind == b.kind and a.name == b.name:
         case a.kind
-        of tkInt, tkFloat, tkStr, tkBool, tkNone:
+        of tkInt, tkFloat, tkStr, tkBytes, tkBool, tkNone:
             return a
         of tkList, tkSet, tkGenerator:
             return TypeRef(kind: a.kind, elementType: coalesce(a.elementType, b.elementType))
@@ -288,6 +289,7 @@ proc displayName*(t: TypeRef): string =
     of tkInt: "int"
     of tkFloat: "float"
     of tkStr: "str"
+    of tkBytes: "bytes"
     of tkBool: "bool"
     of tkList:
         if t.elementType.isNil or t.elementType.kind in {tkUnknown, tkAny}: "list"
@@ -422,6 +424,7 @@ proc annotationType(text: string): TypeRef =
     of "int": intType()
     of "float": floatType()
     of "str": strType()
+    of "bytes": bytesType()
     of "bool": boolType()
     of "none", "None": noneType()
     of "list", "List": TypeRef(kind: tkList)
@@ -466,6 +469,7 @@ proc elementTypeOf(t: TypeRef): TypeRef =
     of tkTuple:
         if t.elementTypes.len > 0: t.elementTypes[0] else: unknownType()
     of tkStr: strType()
+    of tkBytes: intType()
     else: unknownType()
 
 proc indexResultType(t: TypeRef, indexType: TypeRef): TypeRef =
@@ -482,6 +486,7 @@ proc indexResultType(t: TypeRef, indexType: TypeRef): TypeRef =
         else:
             t.valueType
     of tkStr: strType()
+    of tkBytes: intType()
     of tkTuple:
         if indexType.kind == tkInt: unknownType()
         else: unknownType()
@@ -633,6 +638,8 @@ proc builtinSignature(name: string): tuple[params: seq[Parameter],
         (@[makeParam("object")], intType(), "Return the number of items in a container.")
     of "str":
         (@[makeParam("object")], strType(), "Return the string representation of a value.")
+    of "bytes":
+        (@[makeParam("source")], bytesType(), "Create immutable binary data.")
     of "repr":
         (@[makeParam("object")], strType(), "Return the quoted representation of a value.")
     of "int":
@@ -705,7 +712,7 @@ proc createBuiltins(): Table[string, Symbol] =
         of "dict": typeRef = dictType()
         of "tuple": typeRef = TypeRef(kind: tkTuple)
         of "set": typeRef = setType()
-        of "int", "float", "str", "bool":
+        of "int", "float", "str", "bool", "bytes":
             typeRef = instanceType(name)
         else: discard
         result[name] = Symbol(name: name, kind: skBuiltin, typeRef: typeRef,
@@ -1615,6 +1622,7 @@ proc inferBinaryType(analyzer: var Analyzer, scope: Scope, expr: BinaryExpr): Ty
     let op = expr.opr.kind
     if op == Add or op == AddAssign:
         if left.kind == tkStr or right.kind == tkStr: return strType()
+        if left.kind == tkBytes and right.kind == tkBytes: return bytesType()
         if left.kind == tkList or right.kind == tkList: return coalesce(left, right)
         if left.kind == tkFloat or right.kind == tkFloat: return floatType()
         if left.kind == tkInt and right.kind == tkInt: return intType()
@@ -1622,6 +1630,10 @@ proc inferBinaryType(analyzer: var Analyzer, scope: Scope, expr: BinaryExpr): Ty
     if op in {Sub, Mul, FloorDiv, Mod}:
         if left.kind == tkStr or right.kind == tkStr:
             if op == Mul: return strType()
+        if op == Mul and
+                ((left.kind == tkBytes and right.kind == tkInt) or
+                 (left.kind == tkInt and right.kind == tkBytes)):
+            return bytesType()
         if left.kind == tkFloat or right.kind == tkFloat: return floatType()
         if left.kind == tkInt and right.kind == tkInt: return intType()
         return unknownType()
@@ -1666,6 +1678,7 @@ proc inferCallType(analyzer: var Analyzer, scope: Scope, expr: CallExpr): TypeRe
         of "int": return intType()
         of "float": return floatType()
         of "str", "repr": return strType()
+        of "bytes": return bytesType()
         of "bool": return boolType()
         of "len": return intType()
         of "list": return listType()

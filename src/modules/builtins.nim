@@ -273,12 +273,47 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectCount("len", arguments, 1, 1)
         case arguments[0].kind
         of vkString: return intValue(runeCount(arguments[0].stringValue))
+        of vkBytes: return intValue(arguments[0].bytesValue.len)
         of vkList: return intValue(arguments[0].listValue.len)
         of vkDict: return intValue(arguments[0].dictValue.len)
         of vkTuple: return intValue(arguments[0].tupleValue.len)
         of vkSet: return intValue(arguments[0].setValue.len)
         else: fail("TypeError", "object of type '" & typeName(arguments[0]) &
                    "' has no len()"))
+
+    result.register("bytes", proc(api: RootRef, arguments: seq[Value],
+                                  keywords: seq[tuple[name: string, value: Value]]): Value =
+        expectNoKeywords("bytes", keywords)
+        expectCount("bytes", arguments, 0, 1)
+        if arguments.len == 0:
+            return bytesValue("")
+        let source = arguments[0]
+        if source.kind == vkBytes:
+            return source
+        if source.kind == vkString:
+            return bytesValue(source.stringValue)
+        if source.kind in {vkInt, vkBool}:
+            let count = if source.kind == vkBool:
+                            (if source.boolValue: 1 else: 0)
+                        else: source.intValue
+            if count < 0:
+                fail("ValueError", "negative count")
+            if count > MaxRangeLength:
+                fail("MemoryError", "bytes object is too large")
+            return bytesValue(repeat('\0', count))
+        var raw = ""
+        let items = hooks.makeIterator(source)
+        if items.len > MaxRangeLength:
+            fail("MemoryError", "bytes object is too large")
+        for item in items:
+            let byte =
+                if item.kind == vkBool: (if item.boolValue: 1 else: 0)
+                elif item.kind == vkInt: item.intValue
+                else: fail("TypeError", "'bytes' object cannot be interpreted as an integer")
+            if byte < 0 or byte > 255:
+                fail("ValueError", "bytes must be in range(0, 256)")
+            raw.add(char(byte))
+        return bytesValue(raw))
 
     result.register("str", proc(api: RootRef, arguments: seq[Value],
                                 keywords: seq[tuple[name: string, value: Value]]): Value =

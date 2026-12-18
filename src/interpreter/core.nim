@@ -330,12 +330,21 @@ proc installRuntimeHooks() =
             of vkString:
                 for character in runeStrings(value.stringValue):
                     result.add(stringValue(character))
+            of vkBytes:
+                for character in value.bytesValue:
+                    result.add(intValue(ord(character)))
             of vkDict:
                 for key in value.dictValue.keys:
                     if key in value.dictData.originals:
                         result.add(value.dictData.originals[key])
                     else:
                         result.add(originalKeyValue(key))
+            of vkGenerator:
+                while true:
+                    let produced = activeInterpreter.nextGenerator(value, noneValue())
+                    if not produced.hasValue:
+                        break
+                    result.add(produced.value)
             else:
                 fail("TypeError", "'" & typeName(value) & "' object is not iterable"),
         caseOf: proc(value: Value, candidate: Value): bool =
@@ -345,6 +354,7 @@ proc installRuntimeHooks() =
                 of "int": return value.kind in {vkInt, vkBool}
                 of "float": return value.kind == vkFloat
                 of "str": return value.kind == vkString
+                of "bytes": return value.kind == vkBytes
                 of "bool": return value.kind == vkBool
                 of "none": return value.kind == vkNone
                 of "list": return value.kind == vkList
@@ -361,7 +371,7 @@ proc installRuntimeHooks() =
                 if candidate.classValue.isException:
                     return value.kind == vkInstance and
                            value.instanceValue.klass.classValue.isException
-                if name in ["int", "float", "str", "bool", "none", "list", "dict", "set",
+                if name in ["int", "float", "str", "bytes", "bool", "none", "list", "dict", "set",
                             "tuple", "function"]:
                     if name == "int": return value.kind in {vkInt, vkBool}
                     return typeName(value) == name
@@ -571,6 +581,9 @@ proc iterableItems*(self: Interpreter, value: Value,
     of vkString:
         for character in runeStrings(value.stringValue):
             result.add(stringValue(character))
+    of vkBytes:
+        for character in value.bytesValue:
+            result.add(intValue(ord(character)))
     of vkDict:
         for key in value.dictValue.keys:
             if key in value.dictData.originals:
@@ -756,6 +769,12 @@ proc evaluateComparison(self: Interpreter, operatorKind: TokenKind,
                 self.normalizeError("TypeError", "'in <string>' requires string as left operand, not " &
                                     typeName(leftValue), location)
             present = leftValue.stringValue in rightValue.stringValue
+        of vkBytes:
+            if leftValue.kind != vkInt:
+                self.normalizeError("TypeError", "'in <bytes>' requires an integer as left operand, not " &
+                                    typeName(leftValue), location)
+            present = leftValue.intValue >= 0 and leftValue.intValue <= 255 and
+                char(leftValue.intValue) in rightValue.bytesValue
         else:
             self.normalizeError("TypeError", "argument of type '" & typeName(rightValue) &
                                 "' is not iterable", location)
@@ -783,6 +802,9 @@ proc repeatSequence(self: Interpreter, sequence, times: Value,
     of vkString:
         let safeCount = self.checkedRepeatCount(sequence.stringValue.len, count, location)
         stringValue(sequence.stringValue.repeat(safeCount))
+    of vkBytes:
+        let safeCount = self.checkedRepeatCount(sequence.bytesValue.len, count, location)
+        bytesValue(sequence.bytesValue.repeat(safeCount))
     of vkList:
         let safeCount = self.checkedRepeatCount(sequence.listValue.len, count, location)
         var items: seq[Value] = @[]
@@ -896,6 +918,8 @@ proc evalBinary(self: Interpreter, operatorKind: TokenKind, leftValue,
     of Add:
         if leftValue.kind == vkString and rightValue.kind == vkString:
             return stringValue(leftValue.stringValue & rightValue.stringValue)
+        if leftValue.kind == vkBytes and rightValue.kind == vkBytes:
+            return bytesValue(leftValue.bytesValue & rightValue.bytesValue)
         if leftValue.kind == vkList and rightValue.kind == vkList:
             var items = leftValue.listValue
             items.add(rightValue.listValue)
@@ -934,6 +958,10 @@ proc evalBinary(self: Interpreter, operatorKind: TokenKind, leftValue,
         if leftValue.kind == vkString and rightValue.kind == vkInt:
             return self.repeatSequence(leftValue, rightValue, location)
         if leftValue.kind == vkInt and rightValue.kind == vkString:
+            return self.repeatSequence(rightValue, leftValue, location)
+        if leftValue.kind == vkBytes and rightValue.kind == vkInt:
+            return self.repeatSequence(leftValue, rightValue, location)
+        if leftValue.kind == vkInt and rightValue.kind == vkBytes:
             return self.repeatSequence(rightValue, leftValue, location)
         if leftValue.kind == vkList and rightValue.kind == vkInt:
             return self.repeatSequence(leftValue, rightValue, location)
@@ -1178,6 +1206,7 @@ proc typeMatches(self: Interpreter, value: Value, expected: string,
     of "float": return value.kind == vkFloat
     of "number": return value.kind in {vkInt, vkFloat}
     of "str", "string": return value.kind == vkString
+    of "bytes": return value.kind == vkBytes
     of "bool", "boolean": return value.kind == vkBool
     of "none", "None": return value.kind == vkNone
     of "list":
@@ -1960,6 +1989,10 @@ proc evaluateIndex(self: Interpreter, expr: IndexExpr, objectValue: Value,
         let characters = runeStrings(objectValue.stringValue)
         let index = normalizedIndex(indexValue.intValue, characters.len, "string")
         result = stringValue(characters[index])
+    of vkBytes:
+        let index = normalizedIndex(indexValue.intValue, objectValue.bytesValue.len,
+                                    "bytes")
+        result = intValue(ord(objectValue.bytesValue[index]))
     else:
         self.normalizeError("TypeError", "'" & typeName(objectValue) &
                             "' object is not subscriptable", location)
@@ -2006,10 +2039,11 @@ proc sliceBounds(self: Interpreter, length: int, startExpr, stopExpr, stepExpr: 
 proc evaluateSlice(self: Interpreter, expr: SliceExpr, objectValue: Value,
                    location: SourceLocation): Value =
     case objectValue.kind
-    of vkList, vkTuple, vkString:
+    of vkList, vkTuple, vkString, vkBytes:
         let length =
             if objectValue.kind == vkList: objectValue.listValue.len
             elif objectValue.kind == vkTuple: objectValue.tupleValue.len
+            elif objectValue.kind == vkBytes: objectValue.bytesValue.len
             else: runeCount(objectValue.stringValue)
         let bounds = self.sliceBounds(length, expr.start, expr.stop, expr.step, location)
         if objectValue.kind == vkString:
@@ -2029,6 +2063,18 @@ proc evaluateSlice(self: Interpreter, expr: SliceExpr, objectValue: Value,
                     text.add(characters[index])
                     index += bounds.step
             return stringValue(text)
+        if objectValue.kind == vkBytes:
+            var raw = ""
+            var index = bounds.start
+            if bounds.step > 0:
+                while index < min(bounds.stop, length):
+                    raw.add(objectValue.bytesValue[index])
+                    index += bounds.step
+            else:
+                while index > bounds.stop and index >= 0 and index < length:
+                    raw.add(objectValue.bytesValue[index])
+                    index += bounds.step
+            return bytesValue(raw)
         let source = if objectValue.kind == vkList: objectValue.listValue
                      else: objectValue.tupleValue
         var items: seq[Value] = @[]
@@ -3875,7 +3921,7 @@ proc valueIsInstance*(self: Interpreter, value: Value, candidate: Value): bool =
         if candidate.classValue.isException:
             return value.kind == vkInstance and
                    self.isSubclass(value.instanceValue.klass, name)
-        if name in ["int", "float", "str", "bool", "none", "list", "dict", "set",
+        if name in ["int", "float", "str", "bytes", "bool", "none", "list", "dict", "set",
                     "tuple", "function", "type", "object"]:
             if name == "object":
                 return true

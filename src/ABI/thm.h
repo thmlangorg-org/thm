@@ -147,7 +147,7 @@ extern "C" {
 
 /* Current ABI version supported by this header. */
 #define THM_ABI_VERSION 2
-#define THM_ABI_MINOR 0
+#define THM_ABI_MINOR 1
 
 /* Whether the runtime still accepts modules that predate ABI versioning. */
 #define THM_LEGACY_ABI_SUPPORTED 1
@@ -198,7 +198,8 @@ typedef enum thm_kind {
     THM_KIND_INSTANCE = 10,
     THM_KIND_FUNCTION = 11,
     THM_KIND_MODULE = 12,
-    THM_KIND_OTHER = 13
+    THM_KIND_OTHER = 13,
+    THM_KIND_BYTES = 14
 } thm_kind;
 
 typedef struct thm_value thm_value;   /* opaque Thm value handle */
@@ -343,7 +344,7 @@ typedef struct thm_api {
     thm_value *(*make_exception)(thm_module *module, const char *exception_name,
                                  const char *message);
 
-    /* binary data (stored in a Thm string value) */
+    /* binary data (stored in a Thm bytes value) */
     thm_value *(*value_data)(const void *data, size_t length);
     const void *(*value_bytes)(const thm_value *value, size_t *length);
 
@@ -720,9 +721,9 @@ static inline thm_value *thm_string(thm_module *m, const char *value) {
 }
 
 /*
- * Create a string value from arbitrary bytes (may contain NUL bytes). `data`
+ * Create a bytes value from arbitrary bytes (may contain NUL bytes). `data`
  * must be non-NULL when `length > 0`; `data == NULL && length == 0` creates the
- * empty string. The bytes are copied. A length that does not fit the host's
+ * empty bytes value. The bytes are copied. A length that does not fit the host's
  * addressable memory / integer type is rejected (NULL, OverflowError recorded).
  * Returns an owned handle.
  */
@@ -735,11 +736,10 @@ static inline thm_value *thm_data(thm_module *m, const void *data, size_t length
 }
 
 /*
- * Bytes of a string value and its length in bytes; NULL when not a string.
+ * Bytes of a bytes or string value and its length; NULL for other kinds.
  * The returned pointer is borrowed from the host and valid while the handle
- * is alive and the value is not mutated (e.g. list_append on a list value does
- * not move string storage). *length is set to 0 on failure. An empty string
- * returns a valid non-NULL pointer with length 0.
+ * is alive and the value is not mutated. *length is set to 0 on failure; an
+ * empty value returns a valid non-NULL pointer with length 0.
  */
 static inline const void *thm_bytes(thm_module *m, const thm_value *value,
                                     size_t *length) {
@@ -888,11 +888,11 @@ static inline int thm_as_bool(thm_module *m, const thm_value *value,
 }
 
 /*
- * Borrowed pointer to the string's bytes (NUL terminated, UTF-8 for text
- * strings; binary data from thm_data is returned verbatim and may contain NUL
+ * Borrowed pointer to a string's/bytes' contents (NUL terminated, UTF-8 for
+ * text strings; binary data from thm_data is returned verbatim and may contain NUL
  * bytes - use thm_bytes to get its length). Valid while the handle is alive and
  * the value is not mutated; do not free. Returns NULL when `value` is not a
- * string or on a wrong thread; *ok is then 0.
+ * string/bytes value or on a wrong thread; *ok is then 0.
  */
 static inline const char *thm_as_string(thm_module *m,
                                         const thm_value *value, int *ok) {

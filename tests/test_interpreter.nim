@@ -30,6 +30,32 @@ y
 """)
         check results[^1].intValue == 20
 
+    test "bytes construction, indexing, slicing, iteration and type checks":
+        let results = runSource("""
+data = bytes([0, 65, 255])
+[len(data), data[1], data[::-1], bytes("é"), isinstance(data, bytes),
+ data + bytes([1]), data * 2, 255 in data, list(data)]
+""")
+        let values = results[^1].listValue
+        check values[0].intValue == 3
+        check values[1].intValue == 65
+        check values[2].bytesValue == "\xffA\0"
+        check values[3].bytesValue == "é"
+        check values[4].boolValue
+        check values[5].bytesValue == "\0A\xff\1"
+        check values[6].bytesValue == "\0A\xff\0A\xff"
+        check values[7].boolValue
+        check values[8].listValue[0].intValue == 0
+        check values[8].listValue[1].intValue == 65
+        check values[8].listValue[2].intValue == 255
+        check runSource("bytes(2)")[^1].bytesValue == "\0\0"
+        let keyed = runSource("values = {bytes([65]): 7}\nvalues[bytes([65])]")
+        check keyed[^1].intValue == 7
+        check runSource("repr(bytes([0, 65, 255]))")[^1].stringValue ==
+            "b'\\x00A\\xff'"
+        expect CatchableError:
+            discard runSource("bytes([256])")
+
     test "dictionary unpacking merges mappings at runtime":
         let results = runSource("base = {\"a\": 1}\nmerged = {**base, \"b\": 2}\nmerged[\"a\"] + merged[\"b\"]")
         check results[^1].intValue == 3

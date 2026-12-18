@@ -215,7 +215,7 @@ THM_MODULE_INIT_V(99, 0) {
                     discard runFile(main, allowNative = true)
                 except ThmError as error:
                     check "99.0" in error.detail
-                    check "2.0" in error.detail
+                    check "2.1" in error.detail
                 # The incompatible module must not have registered anything.
                 check not isNativeModuleLoaded(library)
 
@@ -819,7 +819,7 @@ out
 } while (0)
 int main(void) {
     CHECK("THM_ABI_VERSION", THM_ABI_VERSION, 2);
-    CHECK("THM_ABI_MINOR", THM_ABI_MINOR, 0);
+    CHECK("THM_ABI_MINOR", THM_ABI_MINOR, 1);
     CHECK("THM_FEATURE_ERROR_CONTEXT", THM_FEATURE_ERROR_CONTEXT, 1);
     CHECK("THM_FEATURE_HANDLE_REFS", THM_FEATURE_HANDLE_REFS, 2);
     CHECK("THM_FEATURE_CONTAINERS", THM_FEATURE_CONTAINERS, 4);
@@ -849,6 +849,7 @@ int main(void) {
     CHECK("THM_KIND_FUNCTION", THM_KIND_FUNCTION, 11);
     CHECK("THM_KIND_MODULE", THM_KIND_MODULE, 12);
     CHECK("THM_KIND_OTHER", THM_KIND_OTHER, 13);
+    CHECK("THM_KIND_BYTES", THM_KIND_BYTES, 14);
     printf("%d %d %u\\n", THM_ABI_VERSION, THM_ABI_MINOR, (unsigned)THM_FEATURE_ALL);
     printf("%u %u %u %u %u %u %u\\n", (unsigned)THM_FEATURE_ERROR_CONTEXT,
         (unsigned)THM_FEATURE_HANDLE_REFS, (unsigned)THM_FEATURE_CONTAINERS,
@@ -1230,6 +1231,7 @@ static thm_value *probe(thm_module *m, thm_args *args) {
     int ok = 0;
     const char *text = thm_as_string(m, value, &ok);
     int text_ok = (text != NULL && ok == 1 && text[0] == 'a' && text[2] == 'b');
+    int kind_ok = thm_kind_of(m, value) == THM_KIND_BYTES;
     thm_value *empty = thm_data(m, NULL, 0);
     size_t empty_length = 99;
     const void *empty_bytes = thm_bytes(m, empty, &empty_length);
@@ -1240,7 +1242,7 @@ static thm_value *probe(thm_module *m, thm_args *args) {
     int has = thm_get_error(m, &name, &message);
     thm_clear_error(m);
     char buffer[256];
-    snprintf(buffer, sizeof buffer, "%d:%d:%d:%s", text_ok, empty_ok,
+    snprintf(buffer, sizeof buffer, "%d:%d:%d:%d:%s", kind_ok, text_ok, empty_ok,
              huge != NULL, has == 1 ? (name ? name : "") : "");
     return thm_string(m, buffer);
 }
@@ -1255,7 +1257,7 @@ THM_MODULE_INIT() {
             else:
                 let main = root / "main.thm"
                 writeFile(main, "import binary_mod\nbinary_mod.probe()\n")
-                check runFile(main, allowNative = true)[^1].stringValue == "1:1:0:OverflowError"
+                check runFile(main, allowNative = true)[^1].stringValue == "1:1:1:0:OverflowError"
 
     test "strings: empty, NULL and borrowed pointer lifetime":
         when defined(linux):
@@ -1320,7 +1322,7 @@ static void *worker(void *unused) {
     if (made != NULL) thm_value_release(g_module, made);
     thm_value *list = thm_list(g_module);
     if (list != NULL) { g_made = 2; thm_value_release(g_module, list); }
-    int ok = 0;
+    int ok = 7;
     (void)thm_as_int(g_module, g_value, &ok);
     g_kind = ok;
     g_release = thm_value_retain(g_module, g_value);
@@ -1355,7 +1357,7 @@ THM_MODULE_INIT() {
                 # Wrong-thread calls: unload returns THM_STATUS_ERROR (1), kind
                 # query rejects (ok=0), retain returns INVALID_ARGUMENT (2), no
                 # handle is created (0), and the main thread still sees int (2).
-                check got == "1:1:0:2:2"
+                check got == "1:0:2:0:2"
 
     test "class handles are unloaded with their module and stale classes fail safely":
         when defined(linux):

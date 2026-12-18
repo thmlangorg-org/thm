@@ -8,7 +8,7 @@ The global built-ins currently have these argument forms:
 | --- | --- | --- |
 | `print`, `write`, `দেখাও` | Any number of values | `sep`/`end`, or Bangla `বিভাজক`/`শেষ` for `দেখাও` |
 | `len`, `repr`, `type`, `abs`, `id`, `callable`, `hash`, `iter`, `any`, `all`, `reversed` | One positional argument | Rejected |
-| `str`, `float`, `bool`, `list`, `tuple`, `set` | Zero or one positional argument | Rejected |
+| `str`, `float`, `bool`, `list`, `tuple`, `set`, `bytes` | Zero or one positional argument | Rejected |
 | `int` | Zero to two positional arguments: `value[, base]` | Rejected |
 | `isinstance` | Two positional arguments | Rejected |
 | `round` | One or two positional arguments: `value[, digits]` | Rejected |
