@@ -169,7 +169,8 @@ proc loadNativeModule*(path, moduleName: string,
     initHostThread()
     let handle = openNativeLibrary(path)
     let initEntry = cast[NativeModuleInitProc](symAddr(handle, "thm_module_init"))
-    let builder = newModuleBuilder(moduleName, absolutePath(path), lookup)
+    let nativeModuleName = moduleName.split('.', maxsplit = 1)[0]
+    let builder = newModuleBuilder(nativeModuleName, absolutePath(path), lookup)
     ## The library handle is owned by `nativeHandles[key]` and closed exactly
     ## once by `closeNativeHandle` when the module is unloaded.
     if initEntry != nil:
@@ -270,6 +271,8 @@ proc defaultModuleSearchPaths*(): seq[ModuleSearchPath] =
         result.add(ModuleSearchPath(kind: mpkStdlib, path: absolutePath(path)))
     for path in [homeThm / "site-packages", homeThm / "lib"]:
         result.add(ModuleSearchPath(kind: mpkSitePkg, path: absolutePath(path)))
+    for path in [homeThm / "thm-native-modules"]:
+        result.add(ModuleSearchPath(kind: mpkStdlib, path: absolutePath(path)))
 
 proc newModuleLoader*(searchPaths: openArray[string] = []): ModuleLoader =
     result.baseDirectory = getCurrentDir()

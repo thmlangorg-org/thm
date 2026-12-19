@@ -280,11 +280,16 @@ proc newInterpreter*(filePath = "", moduleSearchPaths: openArray[string] = [],
                      scriptArgs: openArray[string] = [],
                      allowNative = false): Interpreter =
     var loader = newModuleLoader(@["."])
+    var scriptLibPath = ""
     if filePath.len > 0:
-        loader.addSearchPath(parentDir(absolutePath(filePath)))
-        loader.baseDirectory = parentDir(absolutePath(filePath))
+        let scriptDirectory = parentDir(absolutePath(filePath))
+        loader.addSearchPath(scriptDirectory)
+        scriptLibPath = scriptDirectory / "lib"
+        loader.baseDirectory = scriptDirectory
     for searchPath in moduleSearchPaths:
         loader.addSearchPath(searchPath)
+    if scriptLibPath.len > 0:
+        loader.addSearchPath(scriptLibPath)
     result = Interpreter(
         filePath: filePath,
         globals: newEnvironment(),

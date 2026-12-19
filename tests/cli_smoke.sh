@@ -35,6 +35,22 @@ printf 'import pure_module\nwrite(pure_module.value)\n' > "$tmp"
   exit 1
 }
 
+mkdir -p "$tmpdir/lib"
+printf 'value = 43\n' > "$tmpdir/lib/local_lib_module.thm"
+printf 'import local_lib_module\nwrite(local_lib_module.value)\n' > "$tmp"
+[[ $("$cli" "$tmp") == "43" ]] || {
+  echo "script-local lib imports should work without --allow-native" >&2
+  exit 1
+}
+
+mkdir -p "$tmpdir/home/.thm/lib"
+printf 'value = 44\n' > "$tmpdir/home/.thm/lib/home_lib_module.thm"
+printf 'import home_lib_module\nwrite(home_lib_module.value)\n' > "$tmp"
+[[ $(HOME="$tmpdir/home" "$cli" "$tmp") == "44" ]] || {
+  echo "~/.thm/lib imports should work without --allow-native" >&2
+  exit 1
+}
+
 if command -v cc >/dev/null 2>&1; then
   printf 'const char *thm_init(void) { return "value = 42\\n"; }\n' \
     > "$tmpdir/native_module.c"

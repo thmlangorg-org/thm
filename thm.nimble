@@ -48,6 +48,14 @@ task release, "Build release THM executables":
   exec "nim c -d:release --nimcache:nimcache/release_thm --out:build/thm src/thm.nim"
   exec "nim c -d:release --nimcache:nimcache/release_thmlsp --out:build/thmlsp src/thmlsp.nim"
 
+task native, "Build bundled native modules into nout":
+  if not dirExists("nout"):
+    exec "mkdir nout"
+  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmFs --passC:-Isrc/ABI --nimcache:nimcache/native_fs --out:nout/_fs.so src/native/fs.nim"
+  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmOs --passC:-Isrc/ABI --nimcache:nimcache/native_os --out:nout/_os.so src/native/os_api.nim"
+  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmSocket --passC:-Isrc/ABI --nimcache:nimcache/native_socket --out:nout/_socket.so src/native/socket.nim"
+  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmTls --passC:-Isrc/ABI --nimcache:nimcache/native_tls --out:nout/_tls.so src/native/tls.nim"
+
 
 # Dependencies
 

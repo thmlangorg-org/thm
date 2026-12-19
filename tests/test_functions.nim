@@ -11,6 +11,18 @@ f(1) * 10 + f(1, b=5)
 """)
         check results[^1].intValue == 36
 
+    test "multiline function parameters":
+        let results = runSource("""
+func f(
+    a: int,
+    b: int = 2,
+) -> int do {
+    return a + b
+}
+f(3)
+""")
+        check results[^1].intValue == 5
+
     test "*args and **kwargs":
         let results = runSource("""
 func f(a, *rest, **kw) do {

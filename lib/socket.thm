@@ -1,0 +1,413 @@
+import _socket
+
+"""
+this module exposes sockets through the Socket class
+"""
+
+AF_UNSPEC = _socket.AF_UNSPEC
+AF_UNIX = _socket.AF_UNIX
+AF_INET = _socket.AF_INET
+AF_INET6 = _socket.AF_INET6
+SOCK_STREAM = _socket.SOCK_STREAM
+SOCK_DGRAM = _socket.SOCK_DGRAM
+SOCK_RAW = _socket.SOCK_RAW
+IPPROTO_IP = _socket.IPPROTO_IP
+IPPROTO_TCP = _socket.IPPROTO_TCP
+IPPROTO_UDP = _socket.IPPROTO_UDP
+SOL_SOCKET = _socket.SOL_SOCKET
+SO_DEBUG = _socket.SO_DEBUG
+SO_REUSEADDR = _socket.SO_REUSEADDR
+SO_TYPE = _socket.SO_TYPE
+SO_ERROR = _socket.SO_ERROR
+SO_DONTROUTE = _socket.SO_DONTROUTE
+SO_BROADCAST = _socket.SO_BROADCAST
+SO_SNDBUF = _socket.SO_SNDBUF
+SO_RCVBUF = _socket.SO_RCVBUF
+SO_KEEPALIVE = _socket.SO_KEEPALIVE
+SO_OOBINLINE = _socket.SO_OOBINLINE
+SO_REUSEPORT = _socket.SO_REUSEPORT
+SO_LINGER = _socket.SO_LINGER
+SO_RCVTIMEO = _socket.SO_RCVTIMEO
+SO_SNDTIMEO = _socket.SO_SNDTIMEO
+SO_ACCEPTCONN = _socket.SO_ACCEPTCONN
+TCP_NODELAY = _socket.TCP_NODELAY
+IPV6_V6ONLY = _socket.IPV6_V6ONLY
+SHUT_RD = _socket.SHUT_RD
+SHUT_WR = _socket.SHUT_WR
+SHUT_RDWR = _socket.SHUT_RDWR
+MSG_PEEK = _socket.MSG_PEEK
+MSG_NOSIGNAL = _socket.MSG_NOSIGNAL
+MSG_DONTWAIT = _socket.MSG_DONTWAIT
+
+error = _socket.error
+timeout = _socket.timeout
+gaierror = _socket.gaierror
+herror = _socket.herror
+
+
+class Socket(_socket.Socket) do{
+    func __init__(self, family: int = AF_INET, type: int = SOCK_STREAM, proto: int = 0) : none do{
+        super().__init__(family, type, proto)
+    }
+
+    func bind(self, address: tuple[str, int] | list[str | int] | str) : none do{
+        return super().bind(address)
+    }
+
+    func listen(self, backlog: int = 5) : none do{
+        return super().listen(backlog)
+    }
+
+    func accept(self) : list do{
+        accepted = super().accept()
+        return [Socket._adopt(accepted[0]), accepted[1]]
+    }
+
+    func connect(self, address: tuple[str, int] | list[str | int] | str) : none do{
+        return super().connect(address)
+    }
+
+    func send(self, data: str | bytes, flags: int = 0) : int do{
+        return super().send(data, flags)
+    }
+
+    func sendall(self, data: str | bytes) : none do{
+        return super().sendall(data)
+    }
+
+    func recv(self, bufsize: int, flags: int = 0) : bytes do{
+        return super().recv(bufsize, flags)
+    }
+
+    func close(self) : none do{
+        return super().close()
+    }
+
+    func shutdown(self, how: int) : none do{
+        return super().shutdown(how)
+    }
+
+    func settimeout(self, timeout: int | float) : none do{
+        return super().settimeout(timeout)
+    }
+
+    func gettimeout(self) : float | none do{
+        return super().gettimeout()
+    }
+
+    func setblocking(self, flag: bool) : none do{
+        return super().setblocking(flag)
+    }
+
+    func getblocking(self) : bool do{
+        return super().getblocking()
+    }
+
+    func fileno(self) : int do{
+        return super().fileno()
+    }
+
+    func getsockname(self) : list do{
+        return super().getsockname()
+    }
+
+    func getpeername(self) : list do{
+        return super().getpeername()
+    }
+
+    func getlocaladdr(self) : list do{
+        return super().getlocaladdr()
+    }
+
+    func getpeeraddr(self) : list do{
+        return super().getpeeraddr()
+    }
+
+    func setsockopt(self, level: int, optname: int, value: int) : none do{
+        return super().setsockopt(level, optname, value)
+    }
+
+    func getsockopt(self, level: int, optname: int) : int do{
+        return super().getsockopt(level, optname)
+    }
+
+    func dup(self) : Socket do{
+        return Socket._adopt(super().dup())
+    }
+
+    @staticmethod
+    func _adopt(native: any) : Socket do{
+        wrapped = Socket(native._family, native._type, native._proto)
+        wrapped.close()
+        wrapped._fd = native._fd
+        native._fd = -1
+        return wrapped
+    }
+
+    @staticmethod
+    func htons(value: int) : int do{
+        return _socket.Socket.htons(value)
+    }
+
+    @staticmethod
+    func ntohs(value: int) : int do{
+        return _socket.Socket.ntohs(value)
+    }
+
+    @staticmethod
+    func gethostname() : str do{
+        return _socket.Socket.gethostname()
+    }
+
+    @staticmethod
+    func getservbyname(name: str, protocol: str = "tcp") : int do{
+        return _socket.Socket.getservbyname(name, protocol)
+    }
+
+    @staticmethod
+    func getservbyport(port: int, protocol: str = "tcp") : str do{
+        return _socket.Socket.getservbyport(port, protocol)
+    }
+
+    @staticmethod
+    func inet_aton(address: str) : bytes do{
+        return _socket.Socket.inet_aton(address)
+    }
+
+    @staticmethod
+    func inet_ntoa(packed: bytes) : str do{
+        return _socket.Socket.inet_ntoa(packed)
+    }
+
+    @staticmethod
+    func inet_pton(family: int, address: str) : bytes do{
+        return _socket.Socket.inet_pton(family, address)
+    }
+
+    @staticmethod
+    func inet_ntop(family: int, packed: bytes) : str do{
+        return _socket.Socket.inet_ntop(family, packed)
+    }
+
+    @staticmethod
+    func create_connection(address: str, port: int, timeout: int | float | none = none) : Socket do{
+        if timeout == none do{
+            return Socket._adopt(_socket.Socket.create_connection(address, port))
+        }
+        return Socket._adopt(_socket.Socket.create_connection(address, port, timeout))
+    }
+
+    @staticmethod
+    func setdefaulttimeout(timeout: int | float) : none do{
+        return _socket.Socket.setdefaulttimeout(timeout)
+    }
+
+    @staticmethod
+    func getdefaulttimeout() : float | none do{
+        return _socket.Socket.getdefaulttimeout()
+    }
+
+    @staticmethod
+    func has_ipv6() : bool do{
+        return _socket.Socket.has_ipv6()
+    }
+
+    @staticmethod
+    func socketpair(family: int = AF_UNIX, type: int = SOCK_STREAM, proto: int = IPPROTO_IP) : list do{
+        pair = _socket.Socket.socketpair(family, type, proto)
+        return [Socket._adopt(pair[0]), Socket._adopt(pair[1])]
+    }
+
+    @staticmethod
+    func fromfd(fd: int, family: int, type: int, proto: int | none = none) : Socket do{
+        if proto == none do{
+            return Socket._adopt(_socket.Socket.fromfd(fd, family, type))
+        }
+        return Socket._adopt(_socket.Socket.fromfd(fd, family, type, proto))
+    }
+
+    @staticmethod
+    func getaddrinfo(host: str, port: int, family: int = 0, type: int = 0) : list do{
+        return _socket.Socket.getaddrinfo(host, port, family, type)
+    }
+}
+
+
+class সকেট(Socket) do{
+    func __init__(self, family: int = AF_INET, type: int = SOCK_STREAM, proto: int = 0) : none do{
+        super().__init__(family, type, proto)
+    }
+
+    func বাঁধুন(self, address: tuple[str, int] | list[str | int] | str) : none do{
+        return super().bind(address)
+    }
+
+    func শুনুন(self, backlog: int = 5) : none do{
+        return super().listen(backlog)
+    }
+
+    func গ্রহণ_করুন(self) : list do{
+        accepted = super().accept()
+        return [সকেট._adopt(accepted[0]), accepted[1]]
+    }
+
+    func সংযোগ_করুন(self, address: tuple[str, int] | list[str | int] | str) : none do{
+        return super().connect(address)
+    }
+
+    func তথ্য_পাঠান(self, data: str | bytes, flags: int = 0) : int do{
+        return super().send(data, flags)
+    }
+
+    func সব_তথ্য_পাঠান(self, data: str | bytes) : none do{
+        return super().sendall(data)
+    }
+
+    func তথ্য_গ্রহণ_করুন(self, bufsize: int, flags: int = 0) : bytes do{
+        return super().recv(bufsize, flags)
+    }
+
+    func বন্ধ_করুন(self) : none do{
+        return super().close()
+    }
+
+    func থামান(self, how: int) : none do{
+        return super().shutdown(how)
+    }
+
+    func সময়সীমা_সেট_করুন(self, timeout: int | float) : none do{
+        return super().settimeout(timeout)
+    }
+
+    func সময়সীমা_নিন(self) : float | none do{
+        return super().gettimeout()
+    }
+
+    func ব্লকিং_সেট_করুন(self, flag: bool) : none do{
+        return super().setblocking(flag)
+    }
+
+    func ব্লকিং_নিন(self) : bool do{
+        return super().getblocking()
+    }
+
+    func ফাইল_নম্বর_নিন(self) : int do{
+        return super().fileno()
+    }
+
+    func নিজের_ঠিকানা_নিন(self) : list do{
+        return super().getsockname()
+    }
+
+    func পিয়ার_ঠিকানা_নিন(self) : list do{
+        return super().getpeername()
+    }
+
+    func সকেট_অপশন_সেট_করুন(self, level: int, optname: int, value: int) : none do{
+        return super().setsockopt(level, optname, value)
+    }
+
+    func সকেট_অপশন_নিন(self, level: int, optname: int) : int do{
+        return super().getsockopt(level, optname)
+    }
+
+    func নকল_করুন(self) : সকেট do{
+        return সকেট._adopt(super().dup())
+    }
+
+    @staticmethod
+    func _adopt(native: any) : সকেট do{
+        wrapped = সকেট(native._family, native._type, native._proto)
+        wrapped.close()
+        wrapped._fd = native._fd
+        native._fd = -1
+        return wrapped
+    }
+
+    @staticmethod
+    func হোস্টনেম_নিন() : str do{
+        return Socket.gethostname()
+    }
+
+    @staticmethod
+    func হোস্ট_ক্রমে_রূপান্তর_করুন(value: int) : int do{
+        return Socket.htons(value)
+    }
+
+    @staticmethod
+    func নেটওয়ার্ক_ক্রম_থেকে_রূপান্তর_করুন(value: int) : int do{
+        return Socket.ntohs(value)
+    }
+
+    @staticmethod
+    func পরিষেবার_পোর্ট_নিন(name: str, protocol: str = "tcp") : int do{
+        return Socket.getservbyname(name, protocol)
+    }
+
+    @staticmethod
+    func পোর্টের_পরিষেবা_নিন(port: int, protocol: str = "tcp") : str do{
+        return Socket.getservbyport(port, protocol)
+    }
+
+    @staticmethod
+    func আইপি_ঠিকানা_প্যাক_করুন(address: str) : bytes do{
+        return Socket.inet_aton(address)
+    }
+
+    @staticmethod
+    func প্যাক_করা_আইপি_ঠিকানা_খুলুন(packed: bytes) : str do{
+        return Socket.inet_ntoa(packed)
+    }
+
+    @staticmethod
+    func আইপি_ঠিকানা_রূপান্তর_করুন(family: int, address: str) : bytes do{
+        return Socket.inet_pton(family, address)
+    }
+
+    @staticmethod
+    func রূপান্তরিত_আইপি_ঠিকানা_খুলুন(family: int, packed: bytes) : str do{
+        return Socket.inet_ntop(family, packed)
+    }
+
+    @staticmethod
+    func সংযোগ_তৈরি_করুন(address: str, port: int, timeout: int | float | none = none) : সকেট do{
+        if timeout == none do{
+            return সকেট._adopt(Socket.create_connection(address, port))
+        }
+        return সকেট._adopt(Socket.create_connection(address, port, timeout))
+    }
+
+    @staticmethod
+    func ডিফল্ট_সময়সীমা_সেট_করুন(timeout: int | float) : none do{
+        return Socket.setdefaulttimeout(timeout)
+    }
+
+    @staticmethod
+    func ডিফল্ট_সময়সীমা_নিন() : float | none do{
+        return Socket.getdefaulttimeout()
+    }
+
+    @staticmethod
+    func আইপিভি৬_সমর্থিত_কি() : bool do{
+        return Socket.has_ipv6()
+    }
+
+    @staticmethod
+    func সকেট_জোড়া_তৈরি_করুন(family: int = AF_UNIX, type: int = SOCK_STREAM, proto: int = IPPROTO_IP) : list do{
+        pair = Socket.socketpair(family, type, proto)
+        return [সকেট._adopt(pair[0]), সকেট._adopt(pair[1])]
+    }
+
+    @staticmethod
+    func ফাইল_বর্ণনাকারী_থেকে_সকেট(fd: int, family: int, type: int, proto: int | none = none) : সকেট do{
+        if proto == none do{
+            return সকেট._adopt(Socket.fromfd(fd, family, type))
+        }
+        return সকেট._adopt(Socket.fromfd(fd, family, type, proto))
+    }
+
+    @staticmethod
+    func ঠিকানা_তথ্য_নিন(host: str, port: int, family: int = 0, type: int = 0) : list do{
+        return Socket.getaddrinfo(host, port, family, type)
+    }
+}

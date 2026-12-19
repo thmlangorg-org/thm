@@ -78,8 +78,12 @@ The module loader keeps search paths categorized as standard library,
 site-package, or user paths. Modules are searched in the importing file's
 directory first, then in the standard-library directories `stdlib/` and `lib/`
 next to the `thm` executable, site packages in `~/.thm/site-packages` and the
-legacy `~/.thm/lib` directory, and finally user paths. Additional directories
-given with `-I` are user paths; repeat `-I` to add more than one:
+legacy `~/.thm/lib` directory, explicit `-I` paths, and finally `lib/` beside
+the source script. The bundled standard-library wrappers are `os`, `fs`,
+`socket` and `tls`; build their native backends with `nimble native`
+(`nout/_os.so`, `nout/_fs.so`, `nout/_socket.so`, `nout/_tls.so`).
+Additional directories given with `-I` are user paths;
+repeat `-I` to add more than one:
 
 ```sh
 thm -I /path/to/extra/modules -I ./vendor program.thm

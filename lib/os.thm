@@ -1,0 +1,224 @@
+import _os
+
+"""
+this module is a thin wrapper around the _os module. It provides a more user-friendly interface for interacting with the operating system, including functions for file and directory manipulation, process management
+"""
+
+
+# variable
+
+sep = _os.sep
+pathsep = _os.pathsep
+curdir = _os.curdir
+pardir = _os.pardir
+linesep = _os.linesep
+
+# bangla version of the above variables
+সেপ = _os.sep
+পাথসেপ = _os.pathsep
+বর্তমান_ডিরেক্টরি = _os.curdir
+পিতৃ_ডিরেক্টরি = _os.pardir
+লাইন_সেপ = _os.linesep
+
+
+# file and directory manipulation functions
+
+func getcwd() : str do{
+    # this function returns the current working directory as a string
+    return _os.getcwd()
+}
+
+func chdir(path: str) : none do{
+    # this function changes the current working directory to the specified path
+    _os.chdir(path)
+}
+func listdir(path: str = ".") : list do{
+    # this function returns a list of the names of the entries in the directory given by path
+    return _os.listdir(path)
+}
+func mkdir(path: str) : none do{
+    # this function creates a new directory at the specified path with the given mode
+    _os.mkdir(path)
+}
+func makedirs(path: str,  exist_ok: bool = false) : none do{
+    # this function creates a directory recursively. If the directory already exists and exist_ok is False, it raises an error
+    _os.makedirs(path,  exist_ok)
+}
+func rmdir(path: str) : none do{
+    # this function removes the directory at the specified path
+    _os.rmdir(path)
+}
+func remove(path: str) : none do{
+    # this function removes the file or directory at the specified path
+    _os.remove(path)
+}
+
+func rename(src: str, dst: str) : none do{
+    # this function renames the file or directory from src to dst
+    _os.rename(src, dst)
+}
+func unlink(path: str) : none do{
+    # this function removes the file at the specified path
+    _os.unlink(path)
+}
+
+func replace(src: str, dst: str) : none do{
+    # this function replaces the file or directory at src with the one at dst
+    _os.replace(src, dst)
+}
+func exists(path: str) : bool do{
+    # this function checks if the specified path exists and returns True if it does, otherwise False
+    return _os.exists(path)
+}
+func isfile(path: str) : bool do{
+    # this function checks if the specified path is a file and returns True if it is, otherwise False
+    return _os.isfile(path)
+}
+func isdir(path: str) : bool do{
+    # this function checks if the specified path is a directory and returns True if it is, otherwise False
+    return _os.isdir(path)
+}
+func getsize(path: str) : int do{
+    # this function returns the size of the file at the specified path
+    return _os.getsize(path)
+}
+
+func chmod(path: str, mode: int) : none do{
+    # this function changes the mode of the file or directory at the specified path
+    _os.chmod(path, mode)
+}
+func stat(path: str) : dict do{
+    # this function returns a dictionary containing information about the file or directory at the specified path
+    return _os.stat(path)
+}
+func walk(path: str) : list do{
+    # this function generates the file names in a directory tree by walking the tree either top-down or bottom-up
+    return _os.walk(path)
+}
+func abspath(path: str) : str do{
+    # this function returns the absolute path of the specified path
+    return _os.abspath(path)
+}
+func basename(path: str) : str do{
+    # this function returns the base name of the specified path
+    return _os.basename(path)
+}
+func dirname(path: str) : str do{
+    # this function returns the directory name of the specified path
+    return _os.dirname(path)
+}
+func normpath(path: str) : str do{
+    # this function normalizes the specified path, collapsing redundant separators and up-level references
+    return _os.normpath(path)
+}
+func split_text(path: str) : tuple do{
+    # this function splits the specified path into a pair (head, tail) where tail is the last pathname component and head is everything leading up to that
+    return _os.split_text(path)
+}
+func join(path: str, *paths: str) : str do{
+    # this function joins one or more path components intelligently
+    return _os.join(path, *paths)
+}
+func getenv(key: str, defl: str = "") : str do{
+    # this function returns the value of the environment variable named varname
+    return _os.getenv(key, defl)
+}
+
+func setenv(key: str, value: str) : none do{
+    # this function sets the environment variable named varname to the string value
+    _os.setenv(key, value)
+}
+func unsetenv(key: str) : none do{
+    # this function deletes the environment variable named varname
+    _os.unsetenv(key)
+}
+func getpid() : int do{
+    # this function returns the current process ID
+    return _os.getpid()
+}
+
+
+# bangla version of the above functions are provided below
+
+func বর্তমান_ডিরেক্টরি_নিন() : str do{
+    return _os.getcwd()
+}
+
+func ডিরেক্টরি_পরিবর্তন_করুন(পথ: str) : none do{
+    _os.chdir(পথ)
+}
+func ডিরেক্টরি_তালিকা_নিন(পথ: str = ".") : list do{
+    return _os.listdir(পথ)
+}
+func ডিরেক্টরি_তৈরি_করুন(পথ: str) : none do{
+    _os.mkdir(পথ)
+}
+func পুনরায়_ডিরেক্টরি_তৈরি_করুন(পথ: str,  বিদ্যমান_থাকলে_ঠিক_আছে: bool = false) : none do{
+    _os.makedirs(পথ,  বিদ্যমান_থাকলে_ঠিক_আছে)
+}
+func ডিরেক্টরি_মুছে_ফেলুন(পথ: str) : none do{
+    _os.rmdir(পথ)
+}
+func ফাইল_মুছে_ফেলুন(পথ: str) : none do{
+    _os.remove(পথ)
+}
+func নাম_পরিবর্তন_করুন(মূল: str, নতুন: str) : none do{
+    _os.rename(মূল, নতুন)
+}
+func আনলিঙ্ক_করুন(পথ: str) : none do{
+    _os.unlink(পথ)
+}
+func প্রতিস্থাপন_করুন(মূল: str, নতুন: str) : none do{
+    _os.replace(মূল, নতুন)
+}
+func বিদ্যমান_কি(পথ: str) : bool do{
+    return _os.exists(পথ)
+}
+func ফাইল_কি(পথ: str) : bool do{
+    return _os.isfile(পথ)
+}
+func ডিরেক্টরি_কি(পথ: str) : bool do{
+    return _os.isdir(পথ)
+}
+func ফাইল_আকার(পথ: str) : int do{
+    return _os.getsize(পথ)
+}
+func অনুমতি_পরিবর্তন_করুন(পথ: str, মোড: int) : none do{
+    _os.chmod(পথ, মোড)
+}
+func তথ্য_নিন(পথ: str) : dict do{
+    return _os.stat(পথ)
+}
+func হেঁটে_চলুন(পথ: str) : list do{
+    return _os.walk(পথ)
+}
+func সম্পূর্ণ_পথ(পথ: str) : str do{
+    return _os.abspath(পথ)
+}
+func বেসনেম(পথ: str) : str do{
+    return _os.basename(পথ)
+}
+func ডিরেক্টরি_নাম(পথ: str) : str do{
+    return _os.dirname(পথ)
+}
+func স্বাভাবিক_পথ(পথ: str) : str do{
+    return _os.normpath(পথ)
+}
+func পথ_বিভাজন_করুন(পথ: str) : tuple do{
+    return _os.split_text(পথ)
+}
+func যোগ_করুন(পথ: str, *পথসমূহ: str) : str do{
+    return _os.join(পথ, *পথসমূহ)
+}
+func পরিবেশ_নিন(চাবি: str, ডিফ: str = "") : str do{
+    return _os.getenv(চাবি, ডিফ)
+}
+func পরিবেশ_সেট_করুন(চাবি: str, মান: str) : none do{
+    _os.setenv(চাবি, মান)
+}
+func পরিবেশ_মুছে_ফেলুন(চাবি: str) : none do{
+    _os.unsetenv(চাবি)
+}
+func প্রক্রিয়া_আইডি_নিন() : int do{
+    return _os.getpid()
+}

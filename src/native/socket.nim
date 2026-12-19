@@ -1,23 +1,8 @@
 ## Native Thm `socket` module.
 ##
-## Two naming layers are provided for every operation:
-##
-##   * Python-style names (`socket`, `bind`, `listen`, `accept`, `connect`,
-##     `send`, `sendall`, `recv`, `close`, `shutdown`, `settimeout`, ...)
-##   * snake_case aliases (`create_socket`, `bind_socket`, `listen_socket`,
-##     `accept_connection`, `connect_socket`, `send_data`, `send_all`,
-##     `recv_data`, `close_socket`, `shutdown_socket`, `set_timeout`, ...).
-##
-## A Python-style `socket` class (described through `thm_source`) wraps the
-## native integer-handle functions, so both forms work:
-##
-##   s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-##   s.bind(("127.0.0.1", 0))
-##   s.listen(2)
-##
-##   # legacy module-function form is kept as well:
-##   fd = socket.socket()
-##   socket.bind(fd, "127.0.0.1", 0)
+## The public interface is class-based: `Socket` owns the native handle and
+## provides instance methods plus class-level socket utilities. Underscored
+## native callbacks are private implementation details used by the class.
 ##
 ## Safety policy:
 ##   * TCP bind/connect and accepted peers are restricted to literal loopback
@@ -1321,80 +1306,158 @@ class Socket do {
         self._family = family
         self._type = type
         self._proto = proto
-        self._fd = create_socket(family, type, proto)
+        self._fd = _create_socket(family, type, proto)
     }
     func bind(self, address) do {
-        bind_socket(self._fd, address[0], address[1])
+        if self._family == AF_UNIX do {
+            _bind_socket(self._fd, address)
+        } else {
+            _bind_socket(self._fd, address[0], address[1])
+        }
         return none
     }
     func listen(self, backlog=5) do {
-        listen_socket(self._fd, backlog)
+        _listen_socket(self._fd, backlog)
         return none
     }
     func accept(self) do {
-        result = accept_connection(self._fd)
+        result = _accept_connection(self._fd)
         return [_wrap_socket(result[0], self._family, self._type, self._proto), [result[1], result[2]]]
     }
     func connect(self, address) do {
-        connect_socket(self._fd, address[0], address[1])
+        if self._family == AF_UNIX do {
+            _connect_socket(self._fd, address)
+        } else {
+            _connect_socket(self._fd, address[0], address[1])
+        }
         return none
     }
     func send(self, data, flags=0) do {
-        return send_data(self._fd, data, flags)
+        return _send_data(self._fd, data, flags)
     }
     func sendall(self, data) do {
-        send_all(self._fd, data)
+        _send_all(self._fd, data)
         return none
     }
     func recv(self, bufsize, flags=0) do {
-        return recv_data(self._fd, bufsize, flags)
+        return _recv_data(self._fd, bufsize, flags)
     }
     func close(self) do {
         if self._fd != -1 do {
-            close_socket(self._fd)
+            _close_socket(self._fd)
             self._fd = -1
         }
         return none
     }
     func shutdown(self, how) do {
-        shutdown_socket(self._fd, how)
+        _shutdown_socket(self._fd, how)
         return none
     }
     func settimeout(self, timeout) do {
-        set_timeout(self._fd, timeout)
+        _set_timeout(self._fd, timeout)
         return none
     }
     func gettimeout(self) do {
-        return get_timeout(self._fd)
+        return _get_timeout(self._fd)
     }
     func setblocking(self, flag) do {
-        set_blocking(self._fd, flag)
+        _set_blocking(self._fd, flag)
         return none
     }
     func getblocking(self) do {
-        return get_blocking(self._fd)
+        return _get_blocking(self._fd)
     }
     func fileno(self) do {
-        return file_no(self._fd)
+        return _file_no(self._fd)
     }
     func getsockname(self) do {
-        return get_sock_name(self._fd)
+        return _get_sock_name(self._fd)
     }
     func getpeername(self) do {
-        return get_peer_name(self._fd)
+        return _get_peer_name(self._fd)
     }
     func setsockopt(self, level, optname, value) do {
-        set_sock_opt(self._fd, level, optname, value)
+        _set_sock_opt(self._fd, level, optname, value)
         return none
     }
     func getsockopt(self, level, optname) do {
-        return get_sock_opt(self._fd, level, optname)
+        return _get_sock_opt(self._fd, level, optname)
+    }
+    func getlocaladdr(self) do {
+        return _get_local_addr(self._fd)
+    }
+    func getpeeraddr(self) do {
+        return _get_peer_addr(self._fd)
+    }
+    func dup(self) do {
+        return _wrap_socket(_dup(self._fd), self._family, self._type, self._proto)
+    }
+    @staticmethod
+    func htons(value) do { return _htons(value) }
+    @staticmethod
+    func ntohs(value) do { return _ntohs(value) }
+    @staticmethod
+    func gethostname() do { return _get_host_name() }
+    @staticmethod
+    func getservbyname(name, protocol="tcp") do {
+        return _get_serv_by_name(name, protocol)
+    }
+    @staticmethod
+    func getservbyport(port, protocol="tcp") do {
+        return _get_serv_by_port(port, protocol)
+    }
+    @staticmethod
+    func inet_aton(address) do { return _inet_a_to_n(address) }
+    @staticmethod
+    func inet_ntoa(packed) do { return _inet_n_to_a(packed) }
+    @staticmethod
+    func inet_pton(family, address) do { return _inet_p_to_n(family, address) }
+    @staticmethod
+    func inet_ntop(family, packed) do { return _inet_n_to_p(family, packed) }
+    @staticmethod
+    func create_connection(address, port, timeout=none) do {
+        if timeout == none do {
+            fd = _create_connection(address, port)
+        } else {
+            fd = _create_connection(address, port, timeout)
+        }
+        return _wrap_socket(fd, AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    }
+    @staticmethod
+    func setdefaulttimeout(timeout) do {
+        return _set_default_timeout(timeout)
+    }
+    @staticmethod
+    func getdefaulttimeout() do { return _get_default_timeout() }
+    @staticmethod
+    func has_ipv6() do { return _has_i_pv_6() }
+    @staticmethod
+    func socketpair(family=AF_UNIX, type=SOCK_STREAM, proto=IPPROTO_IP) do {
+        fds = _socket_pair(family, type, proto)
+        return [
+            _wrap_socket(fds[0], family, type, proto),
+            _wrap_socket(fds[1], family, type, proto)
+        ]
+    }
+    @staticmethod
+    func fromfd(fd, family, type, proto=none) do {
+        if proto == none do {
+            fd = _from_fd(fd, family, type)
+            proto = if family == AF_UNIX do { IPPROTO_IP } else { IPPROTO_TCP }
+        } else {
+            fd = _from_fd(fd, family, type, proto)
+        }
+        return _wrap_socket(fd, family, type, proto)
+    }
+    @staticmethod
+    func getaddrinfo(host, port, family=0, type=0) do {
+        return _get_addr_info(host, port, family, type)
     }
 }
 
 func _wrap_socket(fd, family, type, proto) do {
     s = Socket(family, type, proto)
-    close_socket(s._fd)
+    _close_socket(s._fd)
     s._fd = fd
     return s
 }
@@ -1446,80 +1509,45 @@ proc thmModuleInit(module: ptr ThmModule): cint
     exportInt(module, "MSG_NOSIGNAL", PyMSG_NOSIGNAL)
     exportInt(module, "MSG_DONTWAIT", PyMSG_DONTWAIT)
 
-    # Python-style module functions.
-    thmFunction(module, "socket", socket, 0, 3)
-    thmFunction(module, "bind", bindSocket, 2, 3)
-    thmFunction(module, "listen", listen, 1, 2)
-    thmFunction(module, "accept", accept, 1, 1)
-    thmFunction(module, "connect", connect, 2, 3)
-    thmFunction(module, "send", send, 2, 3)
-    thmFunction(module, "sendall", sendall, 2, 2)
-    thmFunction(module, "recv", recv, 2, 3)
-    thmFunction(module, "close", close, 1, 1)
-    thmFunction(module, "getsockname", getsockname, 1, 1)
-    thmFunction(module, "getpeername", getpeername, 1, 1)
-    thmFunction(module, "getlocaladdr", getlocaladdr, 1, 1)
-    thmFunction(module, "getpeeraddr", getpeeraddr, 1, 1)
-    thmFunction(module, "shutdown", shutdown, 2, 2)
-    thmFunction(module, "settimeout", settimeout, 2, 2)
-    thmFunction(module, "gettimeout", gettimeout, 1, 1)
-    thmFunction(module, "setblocking", setblocking, 2, 2)
-    thmFunction(module, "getblocking", getblocking, 1, 1)
-    thmFunction(module, "fileno", fileno, 1, 1)
-    thmFunction(module, "setsockopt", setsockopt, 4, 4)
-    thmFunction(module, "getsockopt", getsockopt, 3, 3)
-    thmFunction(module, "htons", htons, 1, 1)
-    thmFunction(module, "ntohs", ntohs, 1, 1)
-    thmFunction(module, "gethostname", gethostname, 0, 0)
-    thmFunction(module, "getservbyname", getservbyname, 1, 2)
-    thmFunction(module, "getservbyport", getservbyport, 1, 2)
-    thmFunction(module, "inet_aton", inet_aton, 1, 1)
-    thmFunction(module, "inet_ntoa", inet_ntoa, 1, 1)
-    thmFunction(module, "inet_pton", inet_pton, 2, 2)
-    thmFunction(module, "inet_ntop", inet_ntop, 2, 2)
-    thmFunction(module, "create_connection", create_connection, 2, 3)
-    thmFunction(module, "setdefaulttimeout", setdefaulttimeout, 1, 1)
-    thmFunction(module, "getdefaulttimeout", getdefaulttimeout, 0, 0)
-    thmFunction(module, "has_ipv6", has_ipv6, 0, 0)
-    thmFunction(module, "socketpair", socketpair, 0, 3)
-    thmFunction(module, "dup", dup, 1, 1)
-    thmFunction(module, "fromfd", fromfd, 3, 4)
-    thmFunction(module, "getaddrinfo", getaddrinfo, 2, 4)
-
-    # snake_case naming-conversion aliases (Nim/Odin-style API).
-    thmFunction(module, "create_socket", socket, 0, 3)
-    thmFunction(module, "bind_socket", bindSocket, 2, 3)
-    thmFunction(module, "listen_socket", listen, 1, 2)
-    thmFunction(module, "accept_connection", accept, 1, 1)
-    thmFunction(module, "connect_socket", connect, 2, 3)
-    thmFunction(module, "send_data", send, 2, 3)
-    thmFunction(module, "send_all", sendall, 2, 2)
-    thmFunction(module, "recv_data", recv, 2, 3)
-    thmFunction(module, "close_socket", close, 1, 1)
-    thmFunction(module, "get_sock_name", getsockname, 1, 1)
-    thmFunction(module, "get_peer_name", getpeername, 1, 1)
-    thmFunction(module, "shutdown_socket", shutdown, 2, 2)
-    thmFunction(module, "set_timeout", settimeout, 2, 2)
-    thmFunction(module, "get_timeout", gettimeout, 1, 1)
-    thmFunction(module, "set_blocking", setblocking, 2, 2)
-    thmFunction(module, "get_blocking", getblocking, 1, 1)
-    thmFunction(module, "file_no", fileno, 1, 1)
-    thmFunction(module, "set_sock_opt", setsockopt, 4, 4)
-    thmFunction(module, "get_sock_opt", getsockopt, 3, 3)
-    thmFunction(module, "get_host_name", gethostname, 0, 0)
-    thmFunction(module, "get_serv_by_name", getservbyname, 1, 2)
-    thmFunction(module, "get_serv_by_port", getservbyport, 1, 2)
-    thmFunction(module, "inet_a_to_n", inet_aton, 1, 1)
-    thmFunction(module, "inet_n_to_a", inet_ntoa, 1, 1)
-    thmFunction(module, "inet_p_to_n", inet_pton, 2, 2)
-    thmFunction(module, "inet_n_to_p", inet_ntop, 2, 2)
-    thmFunction(module, "set_default_timeout", setdefaulttimeout, 1, 1)
-    thmFunction(module, "get_default_timeout", getdefaulttimeout, 0, 0)
-    thmFunction(module, "has_i_pv_6", has_ipv6, 0, 0)
-    thmFunction(module, "socket_pair", socketpair, 0, 3)
-    thmFunction(module, "from_fd", fromfd, 3, 4)
-    thmFunction(module, "get_addr_info", getaddrinfo, 2, 4)
-    thmFunction(module, "get_addrinfo", getaddrinfo, 2, 4)
+    # Private callbacks used by the Socket class implementation.
+    thmFunction(module, "_create_socket", socket, 0, 3)
+    thmFunction(module, "_bind_socket", bindSocket, 2, 3)
+    thmFunction(module, "_listen_socket", listen, 1, 2)
+    thmFunction(module, "_accept_connection", accept, 1, 1)
+    thmFunction(module, "_connect_socket", connect, 2, 3)
+    thmFunction(module, "_send_data", send, 2, 3)
+    thmFunction(module, "_send_all", sendall, 2, 2)
+    thmFunction(module, "_recv_data", recv, 2, 3)
+    thmFunction(module, "_close_socket", close, 1, 1)
+    thmFunction(module, "_get_sock_name", getsockname, 1, 1)
+    thmFunction(module, "_get_peer_name", getpeername, 1, 1)
+    thmFunction(module, "_get_local_addr", getlocaladdr, 1, 1)
+    thmFunction(module, "_get_peer_addr", getpeeraddr, 1, 1)
+    thmFunction(module, "_shutdown_socket", shutdown, 2, 2)
+    thmFunction(module, "_set_timeout", settimeout, 2, 2)
+    thmFunction(module, "_get_timeout", gettimeout, 1, 1)
+    thmFunction(module, "_set_blocking", setblocking, 2, 2)
+    thmFunction(module, "_get_blocking", getblocking, 1, 1)
+    thmFunction(module, "_file_no", fileno, 1, 1)
+    thmFunction(module, "_set_sock_opt", setsockopt, 4, 4)
+    thmFunction(module, "_get_sock_opt", getsockopt, 3, 3)
+    thmFunction(module, "_htons", htons, 1, 1)
+    thmFunction(module, "_ntohs", ntohs, 1, 1)
+    thmFunction(module, "_get_host_name", gethostname, 0, 0)
+    thmFunction(module, "_get_serv_by_name", getservbyname, 1, 2)
+    thmFunction(module, "_get_serv_by_port", getservbyport, 1, 2)
+    thmFunction(module, "_inet_a_to_n", inet_aton, 1, 1)
+    thmFunction(module, "_inet_n_to_a", inet_ntoa, 1, 1)
+    thmFunction(module, "_inet_p_to_n", inet_pton, 2, 2)
+    thmFunction(module, "_inet_n_to_p", inet_ntop, 2, 2)
+    thmFunction(module, "_create_connection", create_connection, 2, 3)
+    thmFunction(module, "_set_default_timeout", setdefaulttimeout, 1, 1)
+    thmFunction(module, "_get_default_timeout", getdefaulttimeout, 0, 0)
+    thmFunction(module, "_has_i_pv_6", has_ipv6, 0, 0)
+    thmFunction(module, "_socket_pair", socketpair, 0, 3)
+    thmFunction(module, "_dup", dup, 1, 1)
+    thmFunction(module, "_from_fd", fromfd, 3, 4)
+    thmFunction(module, "_get_addr_info", getaddrinfo, 2, 4)
 
     thmSource(module, cstring(ThmSource))
     0

@@ -1,0 +1,10 @@
+name = thm
+version = 0.1.1
+author        = "sbk-developers"
+description   = "Thm programming language interpreter and language server"
+license       = "MIT"
+
+# dirs
+
+entry = src/thm.nim
+

@@ -17,7 +17,8 @@ print(greet.greet("Thm"))
 ```
 
 Expected output: `42` and `Hello, Thm`. The native library runs inside the Thm
-process.
+process. The name provided to native code through `thm_module_name()` is the
+first component of the import name; anything after the first `.` is ignored.
 
 Thm also still accepts the older `const char *thm_init(void)` bootstrap entry
 point, but it can only return a Thm source string and cannot register native
@@ -240,9 +241,10 @@ nim c --app:lib --noMain:on --nimMainPrefix:thmOs \
 `import _os` exposes `getcwd`, `chdir`, `listdir`, `mkdir`, `makedirs`,
 `remove`/`unlink`, `rmdir`, `rename`, `replace`, `stat`, `walk`, `getsize`,
 `chmod`, `exists`, `isfile`, `isdir`, `getenv`, `setenv`/`putenv`,
-`unsetenv`, and `getpid`. Path helpers are available directly as `join`,
-`basename`, `dirname`, `abspath`, `normpath`, and `splitext`, and with
-`path_`-prefixed aliases. `stat` returns a dictionary of common `st_*` fields;
+`unsetenv`, and `getpid`. Path helpers are available directly as `join`, `basename`,
+`dirname`, `abspath`, `normpath`, `splitext`, and `split_text`, and with
+`path_`-prefixed aliases. `split_text` returns a `(head, tail)` tuple.
+`stat` returns a dictionary of common `st_*` fields;
 `walk` returns entries shaped as `[root, directories, files]`. This is a
 portable common subset, not a drop-in implementation of every CPython `os`
 function or its platform-specific behavior.
@@ -260,9 +262,11 @@ failures raise `OSError`. Use `read_buffer`/`write_buffer`/`append_buffer` for
 arbitrary bytes, including embedded NULs. Both append functions create a
 missing file when its parent directory exists.
 
-`read_buffer(path, offset, length)` requires non-negative values that fit in a
-Nim `int`. It returns up to `length` bytes, so reads that reach or pass EOF
-return the available bytes or an empty buffer; zero-length reads are safe.
+`read_buffer(path, offset, length)` requires a non-negative offset and a length
+of `-1` or a non-negative value, both fitting in a Nim `int`. A length of `-1`
+reads from the offset through EOF. Other lengths return up to that many bytes,
+so reads that reach or pass EOF return the available bytes or an empty buffer;
+zero-length reads are safe.
 `write_buffer(path, offset, data)` overwrites from `offset` without truncating
 later contents. Writing beyond EOF extends the file and the intervening gap
 reads as zero bytes. An empty buffer is a no-op and does not create a missing
@@ -278,41 +282,116 @@ nim c --app:lib --noMain:on --nimMainPrefix:thmSocket \
   --passC:-Isrc/ABI --out:nout/socket.so src/native/socket.nim
 ```
 
-The module mirrors the Python `socket` API with two naming layers (the
-CPython-style names and Nim/Odin-style `snake_case` aliases):
+For the `lib/socket.thm` wrapper, build the same extension under its private
+module name:
 
-- **Constants** — `AF_INET`, `AF_INET6`, `AF_UNIX`, `AF_UNSPEC`, `SOCK_STREAM`,
-  `SOCK_DGRAM`, `SOCK_RAW`, `IPPROTO_IP`, `IPPROTO_TCP`, `IPPROTO_UDP`,
-  `SOL_SOCKET`, `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_BROADCAST`,
-  `SO_RCVBUF`, `SO_SNDBUF`, `SO_LINGER`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,
-  `SO_ACCEPTCONN`, `SO_TYPE`, `SO_ERROR`, `TCP_NODELAY`, `IPV6_V6ONLY`,
-  `SHUT_RD`, `SHUT_WR`, `SHUT_RDWR`, `MSG_PEEK`, `MSG_NOSIGNAL`, `MSG_DONTWAIT`.
-- **Python-style functions** — `socket`, `bind`, `listen`, `accept`, `connect`,
-  `send`, `sendall`, `recv`, `close`, `shutdown`, `settimeout`, `gettimeout`,
-  `setblocking`, `getblocking`, `fileno`, `setsockopt`, `getsockopt`,
-  `getsockname`, `getpeername`, `create_connection`, `socketpair`, `dup`,
-  `fromfd`, `getaddrinfo`, `inet_aton`, `inet_ntoa`, `inet_pton`, `inet_ntop`,
-  `htons`, `ntohs`, `gethostname`, `getservbyname`, `getservbyport`,
-  `setdefaulttimeout`, `getdefaulttimeout`, `has_ipv6`, plus the aliases
-  `getlocaladdr`/`getpeeraddr`.
-- **snake_case aliases** — `create_socket`, `bind_socket`, `listen_socket`,
-  `accept_connection`, `connect_socket`, `send_data`, `send_all`, `recv_data`,
-  `close_socket`, `get_sock_name`, `get_peer_name`, `shutdown_socket`,
-  `set_timeout`, `get_timeout`, `set_blocking`, `get_blocking`, `file_no`,
-  `set_sock_opt`, `get_sock_opt`, `socket_pair`, `from_fd`, `get_addr_info`,
-  `get_addrinfo`, `inet_a_to_n`, `inet_n_to_a`, `inet_p_to_n`, `inet_n_to_p`,
-  `get_host_name`, `get_serv_by_name`, `get_serv_by_port`,
-  `set_default_timeout`, `get_default_timeout`, `has_i_pv_6`.
-- **Python-style `Socket` class** — defined in Thm source over the native
-  handle functions: `Socket(family, type, proto)`, `bind((host, port))`,
-  `listen(backlog)`, `accept()` (returns `[peer_socket, (host, port)]`),
-  `connect((host, port))`, `send`, `sendall`, `recv`, `close`, `shutdown`,
-  `settimeout`, `gettimeout`, `setblocking`, `getblocking`, `fileno`,
-  `getsockname`, `getpeername`, `setsockopt`, `getsockopt`. The legacy
-  module-function form (`h = socket.socket(); socket.bind(h, ...)`) keeps
-  working and returns integer handles; `accept()` returns
-  `[handle, address, port]`; received payloads are `bytes`. `error`,
-  `timeout`, `gaierror` and `herror` are exposed as `OSError` aliases.
+```sh
+nim c --app:lib --noMain:on --nimMainPrefix:thmSocket \
+  --passC:-Isrc/ABI --out:nout/_socket.so src/native/socket.nim
+```
+
+## Built-in `tls` module
+
+The native TLS extension lives in `src/native/tls.nim` and wraps the system
+OpenSSL shared library (`libssl` / `libcrypto`) at runtime, so the module
+builds without OpenSSL headers and without link-time OpenSSL dependencies.
+Build it with:
+
+```sh
+mkdir -p nout
+nim c --app:lib --noMain:on --nimMainPrefix:thmTls \
+  --passC:-Isrc/ABI --out:nout/_tls.so src/native/tls.nim
+```
+
+The public wrapper is `lib/tls.thm` (`import tls`). Client `SSLContext`s
+enable peer-certificate and hostname verification by default and load the
+system trust paths. `load_verify_locations` accepts a CA file, directory,
+PEM string, or PEM bytes; `load_default_certs` remains available to reload the
+system trust paths. Server contexts do not request client certificates unless
+`set_verify` is used. It exposes `SSLContext`
+(`load_verify_locations`, `load_default_certs`, `load_cert_chain`,
+`set_verify`, `set_check_hostname`, `set_ciphers`, `set_ciphersuites`,
+`set_minimum_version`, `set_maximum_version`, `set_options`,
+`set_alpn_protocols`, `wrap_socket`), `SSLSocket` (`do_handshake`/`handshake`,
+`send`, `sendall`, `recv`, `recv_all`, `shutdown`, `close`, `version`,
+`cipher`, `getpeercert`, `verify_result`, `pending`, `session_reused`,
+`server_name`, `selected_alpn_protocol`, `check_verification`, `connected`,
+and the non-blocking `handshake_step`, `recv_step`, `write_step`,
+`set_blocking` helpers), plus the loopback convenience functions
+`tls.connect(host, port, cafile, server_hostname)` and
+`tls.listen(host, port, certfile, keyfile, cafile)`.
+Wrapping a socket transfers its lifetime to `SSLSocket.close()`, which closes
+both the TLS session and the wrapped socket. `TLSListener.close()` closes its
+listening socket and context.
+
+```thm
+import tls
+import socket
+
+server_ctx = tls.SSLContext(tls.PROTOCOL_TLS_SERVER)
+server_ctx.load_cert_chain("cert.pem", "key.pem")
+client_ctx = tls.SSLContext(tls.PROTOCOL_TLS_CLIENT)
+client_ctx.load_verify_locations("cert.pem")
+
+raw = socket.Socket(socket.AF_INET, socket.SOCK_STREAM)
+raw.bind(("127.0.0.1", 0))
+raw.listen(1)
+client = socket.Socket()
+client.connect(raw.getsockname())
+accepted = raw.accept()
+
+client_tls = client_ctx.wrap_socket(client, false, "localhost")
+server_tls = server_ctx.wrap_socket(accepted[0], true, "")
+client_tls.do_handshake()
+server_tls.do_handshake()
+client_tls.sendall(bytes("hello"))
+print(server_tls.recv(5))
+```
+
+Exception classes `SSLError`, `SSLEOFError`, `SSLSyscallError` and
+`SSLCertVerificationError` derive from `OSError`. Certificate hostname
+verification follows OpenSSL 3 rules: certificates need a matching
+`subjectAltName` (DNS or IP), not only a Common Name. Each send/receive
+payload is capped at 1 MiB, and the socket module's loopback-only policy still
+applies to the underlying TCP connection. `tls.connect`/`tls.listen` use
+blocking sockets, so both ends must run in separate processes; inside a single
+Thm script drive both ends with `set_blocking(false)` and the `*_step`
+methods. A Bengali class alias `সকেট` is also provided.
+
+Build all native modules used by the bundled `lib/` wrappers at once with:
+
+```sh
+nimble native
+```
+
+This creates `nout/_fs.so`, `nout/_os.so`, `nout/_socket.so` and
+`nout/_tls.so`.
+`src/native/os_api.nim` is the build entry point that includes `_os.nim`.
+
+The public API is class-based; it does not expose module-level socket
+functions or raw integer handles. Constants and exception aliases remain
+available at module scope. Socket operations are instance methods, while
+general socket utilities are static methods:
+
+```thm
+import socket
+
+server = socket.Socket(socket.AF_INET, socket.SOCK_STREAM)
+server.bind(("127.0.0.1", 0))
+server.listen(2)
+client = socket.Socket()
+client.connect(server.getsockname())
+accepted = server.accept()
+accepted[0].sendall(bytes("hello"))
+message = client.recv(5)
+```
+
+The Bengali API is also class-based through `socket.সকেট`; its instance
+methods include `বাঁধুন`, `শুনুন`, `গ্রহণ_করুন`, `সংযোগ_করুন`,
+`তথ্য_পাঠান`, `তথ্য_গ্রহণ_করুন`, and `বন্ধ_করুন`. Both classes provide
+class-level utilities such as `socketpair`, `create_connection`, `fromfd`,
+`getaddrinfo`, and address conversion helpers. The native module keeps
+underscored callbacks only as internal implementation details.
 
 For safety, TCP bind/connect and accepted peers are restricted to literal
 loopback addresses (`127.0.0.1` or `::1`), `getaddrinfo` resolves literal

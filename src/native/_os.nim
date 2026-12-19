@@ -8,6 +8,16 @@ elif defined(windows):
 
 import ../ABI/thm_abi
 
+{.emit: """
+static inline thm_value *thm_os_tuple(thm_module *module, int count,
+                                      thm_value **items) {
+    return thm_tuple(module, count, (const thm_value **)items);
+}
+""".}
+proc thmOsTuple(module: ptr ThmModule, count: cint,
+                items: ptr ptr ThmValue): ptr ThmValue
+    {.cdecl, importc: "thm_os_tuple", nodecl.}
+
 {.emit: "void thmOsNimMain(void);".}
 proc thmOsNimMain() {.cdecl, importc, nodecl.}
 
@@ -321,6 +331,27 @@ proc splitext(m: ptr ThmModule, args: ptr ThmArgs): ptr ThmValue {.cdecl.} =
     let root = if parts.dir.len == 0: parts.name else: joinPath(parts.dir, parts.name)
     makeStringList(m, [root, parts.ext])
 
+proc splitText(m: ptr ThmModule, args: ptr ThmArgs): ptr ThmValue {.cdecl.} =
+    if not checkCount(m, args, "split_text", 1, 1): return nil
+    let path = stringArg(m, args, 0, "path")
+    if not path.valid: return nil
+    let parts = splitPath(path.value)
+    let head = thmString(m, cstring(parts.head))
+    if head == nil:
+        thmError(m, "RuntimeError", "could not create split_text head")
+        return nil
+    let tail = thmString(m, cstring(parts.tail))
+    if tail == nil:
+        discard thmValueRelease(m, head)
+        thmError(m, "RuntimeError", "could not create split_text tail")
+        return nil
+    var items = [head, tail]
+    result = thmOsTuple(m, cint(items.len), addr items[0])
+    discard thmValueRelease(m, head)
+    discard thmValueRelease(m, tail)
+    if result == nil:
+        thmError(m, "RuntimeError", "could not create split_text result")
+
 proc pathJoin(m: ptr ThmModule, args: ptr ThmArgs): ptr ThmValue {.cdecl.} =
     if not checkCount(m, args, "path_join", 1, -1): return nil
     let first = stringArg(m, args, 0, "path")
@@ -514,6 +545,7 @@ proc thmModuleInit(module: ptr ThmModule): cint
     thmFunction(module, "dirname", dirname, 1, 1)
     thmFunction(module, "normpath", normpath, 1, 1)
     thmFunction(module, "splitext", splitext, 1, 1)
+    thmFunction(module, "split_text", splitText, 1, 1)
     thmFunction(module, "join", pathJoin, 1, -1)
     thmFunction(module, "path_exists", exists, 1, 1)
     thmFunction(module, "path_isfile", isfile, 1, 1)

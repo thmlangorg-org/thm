@@ -17,6 +17,10 @@ proc freshRoot(label: string): string =
                              "_" & $buildCounter)
     createDir(result)
 
+proc thmLiteral(value: string): string =
+    "\"" & value.replace("\\", "\\\\").replace("\"", "\\\"")
+        .replace("\n", "\\n").replace("\r", "\\r") & "\""
+
 proc headerDir(): string =
     ## Directory containing the canonical thm.h.
     parentDir(parentDir(currentSourcePath())) / "src" / "ABI"
@@ -70,12 +74,29 @@ proc compileNimSource(root, prefix, sourcePath: string,
     let library = root / libraryName
     let command = quoteShell(compiler) & " c --app:lib --noMain:on" &
         " --nimMainPrefix:" & prefix & " --path:" & quoteShell(repository) &
+        " --nimcache:" & quoteShell(root / "nimcache") &
         " --passC:-I" & quoteShell(headerDir()) & " --out:" &
         quoteShell(library) & " " & quoteShell(sourcePath)
     check execShellCmd(command) == 0
     library
 
 suite "Native ABI":
+    test "native module names use only the first dot-separated part":
+        when defined(linux):
+            let root = freshRoot("module_name")
+            let library = compileModule(root, "module_name", """
+#include "thm.h"
+THM_MODULE_INIT() {
+    return 0;
+}
+""")
+            if library.len == 0:
+                skip()
+            else:
+                let builder = loadNativeModule(library, "native_module.1.2.so")
+                check builder.name == "native_module"
+                unloadNativeModule(library)
+
     test "Nim native module initializes its runtime before callbacks":
         when defined(linux):
             let root = freshRoot("nim_runtime")
@@ -133,9 +154,12 @@ created = _os.isdir(_os.join(base, "a", "b"))
 listed = _os.listdir(base)
 walked = _os.walk(base)
 parts = _os.splitext("archive.tar.gz")
+split_path = _os.split_text("folder/archive.tar.gz")
 _os.setenv("THM_OS_ABI_TEST", "working")
 env_value = _os.getenv("THM_OS_ABI_TEST")
 _os.unsetenv("THM_OS_ABI_TEST")
+_os.unsetenv("THM_OS_ABI_DEFAULT_TEST")
+default_env_value = _os.getenv("THM_OS_ABI_DEFAULT_TEST")
 _os.rename(_os.join(base, "a", "b"), _os.join(base, "a", "c"))
 renamed = _os.isdir(_os.join(base, "a", "c"))
 _os.chmod(base, 448)
@@ -149,7 +173,9 @@ try do {
 }
 _os.rmdir(_os.join(base, "a", "c"))
 _os.rmdir(_os.join(base, "a"))
-[created, len(listed), len(walked), parts[0], parts[1], env_value, renamed, stat_size >= 0, nonempty_blocked, (stat_mode & 511) == 448]
+[created, len(listed), len(walked), parts[0], parts[1], env_value,
+ split_path[0], split_path[1], default_env_value, renamed, stat_size >= 0,
+ nonempty_blocked, (stat_mode & 511) == 448]
 """)
                 let result = runFile(main, modulePaths = [root],
                     allowNative = true)[^1]
@@ -159,20 +185,40 @@ _os.rmdir(_os.join(base, "a"))
                 check result.listValue[3].stringValue == "archive.tar"
                 check result.listValue[4].stringValue == ".gz"
                 check result.listValue[5].stringValue == "working"
-                check result.listValue[6].boolValue
-                check result.listValue[7].boolValue
-                check result.listValue[8].boolValue
+                check result.listValue[6].stringValue == "folder"
+                check result.listValue[7].stringValue == "archive.tar.gz"
+                check result.listValue[8].stringValue == ""
                 check result.listValue[9].boolValue
+                check result.listValue[10].boolValue
+                check result.listValue[11].boolValue
+                check result.listValue[12].boolValue
+
+                let wrapperMain = root / "wrapper.thm"
+                copyFile(repository / "lib" / "os.thm", root / "os.thm")
+                writeFile(wrapperMain, """
+import os
+os.unsetenv("THM_OS_ABI_DEFAULT_TEST")
+parts = os.split_text("folder/archive.tar.gz")
+default_env = os.getenv("THM_OS_ABI_DEFAULT_TEST")
+[parts[0], parts[1], default_env]
+""")
+                let wrapperResult = runFile(wrapperMain,
+                    modulePaths = [root],
+                    allowNative = true)[^1]
+                check wrapperResult.listValue[0].stringValue == "folder"
+                check wrapperResult.listValue[1].stringValue == "archive.tar.gz"
+                check wrapperResult.listValue[2].stringValue == ""
 
     test "socket module supports loopback TCP and owned Unix sockets":
         when defined(linux):
             let root = freshRoot("nim_socket")
             let repository = parentDir(parentDir(currentSourcePath()))
             let library = compileNimSource(root, "thmSocket",
-                repository / "src" / "native" / "socket.nim", "socket.so")
+                repository / "src" / "native" / "socket.nim", "_socket.so")
             if library.len == 0:
                 skip()
             else:
+                copyFile(repository / "lib" / "socket.thm", root / "socket.thm")
                 let work = root / "work"
                 createDir(work)
                 let unixPath = work / "local.sock"
@@ -181,42 +227,63 @@ _os.rmdir(_os.join(base, "a"))
                 let main = root / "main.thm"
                 writeFile(main, """
 import socket
-server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-socket.bind(server, "127.0.0.1", 0)
-socket.listen(server, 2)
-endpoint = socket.getsockname(server)
-client = socket.socket()
-socket.connect(client, endpoint[0], endpoint[1])
-accepted = socket.accept(server)
-socket.sendall(client, bytes("ping"))
-received = socket.recv(accepted[0], 4)
-tcp_ok = received == bytes("ping") and accepted[1] == "127.0.0.1"
-socket.close(client)
-socket.close(accepted[0])
-socket.close(server)
+import _socket
+server = socket.Socket(socket.AF_INET, socket.SOCK_STREAM)
+server.bind(("127.0.0.1", 0))
+server.listen(2)
+endpoint = server.getsockname()
+client = socket.Socket()
+client.connect(endpoint)
+accepted = server.accept()
+client.sendall(bytes("ping"))
+received = accepted[0].recv(4)
+tcp_ok = received == bytes("ping") and accepted[1][0] == "127.0.0.1"
+client.close()
+accepted[0].close()
+server.close()
 
-unix_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-socket.bind(unix_server, """ & quotedUnixPath & """)
-socket.listen(unix_server, 1)
-unix_client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-socket.connect(unix_client, """ & quotedUnixPath & """)
-unix_accepted = socket.accept(unix_server)
-socket.sendall(unix_client, bytes("local"))
-unix_received = socket.recv(unix_accepted[0], 5)
+unix_server = socket.Socket(socket.AF_UNIX, socket.SOCK_STREAM)
+unix_server.bind(""" & quotedUnixPath & """)
+unix_server.listen(1)
+unix_client = socket.Socket(socket.AF_UNIX, socket.SOCK_STREAM)
+unix_client.connect(""" & quotedUnixPath & """)
+unix_accepted = unix_server.accept()
+unix_client.sendall(bytes("local"))
+unix_received = unix_accepted[0].recv(5)
 unix_ok = unix_received == bytes("local")
-socket.close(unix_client)
-socket.close(unix_accepted[0])
-socket.close(unix_server)
+unix_client.close()
+unix_accepted[0].close()
+unix_server.close()
 
-blocked_socket = socket.socket()
+pair = socket.Socket.socketpair()
+pair[0].sendall(bytes("pair"))
+pair_ok = pair[1].recv(4) == bytes("pair")
+pair[0].close()
+pair[1].close()
+
+bengali_socket = socket.সকেট(socket.AF_INET, socket.SOCK_STREAM)
+bengali_ok = bengali_socket.ব্লকিং_নিন()
+bengali_socket.বন্ধ_করুন()
+bengali_pair = socket.সকেট.সকেট_জোড়া_তৈরি_করুন()
+bengali_pair[0].সব_তথ্য_পাঠান(bytes("bd"))
+bengali_pair_ok = bengali_pair[1].তথ্য_গ্রহণ_করুন(2) == bytes("bd")
+bengali_pair[0].বন্ধ_করুন()
+bengali_pair[1].বন্ধ_করুন()
+
+class_ok = socket.Socket.inet_ntoa(socket.Socket.inet_aton("127.0.0.1")) == "127.0.0.1"
+class_only = not hasattr(socket, "socket") and not hasattr(socket, "bind")
+native_class_only = not hasattr(_socket, "socket") and not hasattr(_socket, "create_socket")
+
+blocked_socket = socket.Socket()
 remote_blocked = false
 try do {
-    socket.connect(blocked_socket, "192.0.2.1", 80)
+    blocked_socket.connect(("192.0.2.1", 80))
 } except OSError do {
     remote_blocked = true
 }
-socket.close(blocked_socket)
-[tcp_ok, unix_ok, remote_blocked, endpoint[1] > 0]
+blocked_socket.close()
+[tcp_ok, unix_ok, remote_blocked, endpoint[1] > 0, pair_ok, bengali_ok, class_ok,
+ class_only, native_class_only, bengali_pair_ok]
 """)
                 let result = runFile(main, modulePaths = [root],
                     allowNative = true)[^1]
@@ -224,6 +291,12 @@ socket.close(blocked_socket)
                 check result.listValue[1].boolValue
                 check result.listValue[2].boolValue
                 check result.listValue[3].boolValue
+                check result.listValue[4].boolValue
+                check result.listValue[5].boolValue
+                check result.listValue[6].boolValue
+                check result.listValue[7].boolValue
+                check result.listValue[8].boolValue
+                check result.listValue[9].boolValue
                 if fileExists(unixPath):
                     removeFile(unixPath)
 
@@ -1668,3 +1741,185 @@ caught
 """)
                 let got = runFile(main, allowNative = true)[^1].stringValue
                 check "C++ exception" in got
+
+    test "TLS client verification, CA data, hostname checks and socket ownership":
+        when defined(linux):
+            let root = freshRoot("nim_tls")
+            let repository = parentDir(parentDir(currentSourcePath()))
+            let compiler = findExe("openssl")
+            if compiler.len == 0:
+                skip()
+            else:
+                let tlsLibrary = compileNimSource(root, "thmTls",
+                    repository / "src" / "native" / "tls.nim", "_tls.so")
+                let socketLibrary = compileNimSource(root, "thmSocket",
+                    repository / "src" / "native" / "socket.nim", "_socket.so")
+                if tlsLibrary.len == 0 or socketLibrary.len == 0:
+                    skip()
+                else:
+                    let certfile = root / "cert.pem"
+                    let keyfile = root / "key.pem"
+                    let certResult = execCmdEx(quoteShell(compiler) &
+                        " req -x509 -newkey rsa:2048 -nodes -days 1 -keyout " &
+                        quoteShell(keyfile) & " -out " & quoteShell(certfile) &
+                        " -subj /CN=localhost -addext " &
+                        quoteShell("subjectAltName=DNS:localhost,IP:127.0.0.1"))
+                    check certResult.exitCode == 0
+                    let certData = thmLiteral(readFile(certfile))
+                    copyFile(repository / "lib" / "tls.thm", root / "tls.thm")
+                    copyFile(repository / "lib" / "socket.thm", root / "socket.thm")
+                    let main = root / "main.thm"
+                    writeFile(main, """
+import socket
+import tls
+from tls import SSLCertVerificationError, SSLError
+
+certificate = """ & certData & """
+
+default_context = tls.SSLContext()
+secure_defaults = default_context.verify_mode == tls.VERIFY_PEER and default_context.check_hostname
+default_context.free()
+
+server_context = tls.SSLContext(tls.PROTOCOL_TLS_SERVER)
+server_context.load_cert_chain(""" & thmLiteral(certfile) & ", " &
+                        thmLiteral(keyfile) & """)
+client_context = tls.SSLContext()
+client_context.load_verify_locations("", "", bytes(certificate))
+
+listener = socket.Socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen(2)
+client = socket.Socket()
+client.connect(listener.getsockname())
+accepted = listener.accept()
+client_tls = client_context.wrap_socket(client, false, "localhost")
+server_tls = server_context.wrap_socket(accepted[0], true, "")
+client_tls.set_blocking(false)
+server_tls.set_blocking(false)
+client_done = false
+server_done = false
+for attempt in range(100) do {
+    if not client_done do {
+        client_done = client_tls.handshake_step()
+    }
+    if not server_done do {
+        server_done = server_tls.handshake_step()
+    }
+}
+handshake_ok = client_done and server_done and client_tls.connected() and server_tls.connected()
+server_name_ok = server_tls.server_name() == "localhost"
+client_tls.set_blocking(true)
+server_tls.set_blocking(true)
+client_tls.sendall(bytes("ping"))
+echo_ok = server_tls.recv(4) == bytes("ping")
+client_tls.close()
+server_tls.close()
+raw_sockets_closed = client._fd == -1 and accepted[0]._fd == -1
+
+ip_client = socket.Socket()
+ip_client.connect(listener.getsockname())
+ip_accepted = listener.accept()
+ip_client_tls = client_context.wrap_socket(ip_client, false, "127.0.0.1")
+ip_server_tls = server_context.wrap_socket(ip_accepted[0], true, "")
+ip_client_tls.set_blocking(false)
+ip_server_tls.set_blocking(false)
+ip_client_done = false
+ip_server_done = false
+for attempt in range(100) do {
+    if not ip_client_done do {
+        ip_client_done = ip_client_tls.handshake_step()
+    }
+    if not ip_server_done do {
+        ip_server_done = ip_server_tls.handshake_step()
+    }
+}
+ip_hostname_ok = ip_client_done and ip_server_done
+ip_client_tls.close()
+ip_server_tls.close()
+
+trunc_client = socket.Socket()
+trunc_client.connect(listener.getsockname())
+trunc_accepted = listener.accept()
+trunc_client_tls = client_context.wrap_socket(trunc_client, false, "localhost")
+trunc_server_tls = server_context.wrap_socket(trunc_accepted[0], true, "")
+trunc_client_tls.set_blocking(false)
+trunc_server_tls.set_blocking(false)
+trunc_client_done = false
+trunc_server_done = false
+for attempt in range(100) do {
+    if not trunc_client_done do {
+        trunc_client_done = trunc_client_tls.handshake_step()
+    }
+    if not trunc_server_done do {
+        trunc_server_done = trunc_server_tls.handshake_step()
+    }
+}
+trunc_accepted[0].close()
+truncated_eof_rejected = false
+try do {
+    trunc_client_tls.recv(1)
+} except OSError do {
+    truncated_eof_rejected = true
+}
+trunc_client_tls.close()
+trunc_server_tls.close()
+
+bad_client_context = tls.SSLContext()
+bad_client_context.load_verify_locations("", "", certificate)
+bad_client = socket.Socket()
+bad_client.connect(listener.getsockname())
+bad_accepted = listener.accept()
+bad_client_tls = bad_client_context.wrap_socket(bad_client, false, "wrong.example")
+bad_server_tls = server_context.wrap_socket(bad_accepted[0], true, "")
+bad_client_tls.set_blocking(false)
+bad_server_tls.set_blocking(false)
+bad_client_done = false
+bad_server_done = false
+hostname_rejected = false
+for attempt in range(100) do {
+    if not bad_client_done and not hostname_rejected do {
+        try do {
+            bad_client_done = bad_client_tls.handshake_step()
+        } except SSLCertVerificationError do {
+            hostname_rejected = true
+            bad_client_done = true
+        }
+    }
+    if not bad_server_done do {
+        try do {
+            bad_server_done = bad_server_tls.handshake_step()
+        } except SSLError do {
+            bad_server_done = true
+        }
+    }
+}
+bad_client_tls.close()
+bad_server_tls.close()
+bad_client_context.free()
+server_context.free()
+listener.close()
+helper_listener = tls.listen("127.0.0.1", 0, """ &
+                        thmLiteral(certfile) & ", " &
+                        thmLiteral(keyfile) & """)
+helper_endpoint = helper_listener.getsockname()
+helper_listener.close()
+[secure_defaults, handshake_ok, server_name_ok, echo_ok,
+ raw_sockets_closed, hostname_rejected, ip_hostname_ok,
+ truncated_eof_rejected, helper_endpoint[1] > 0]
+""")
+                    var result: Value
+                    try:
+                        result = runFile(main, modulePaths = [root],
+                            allowNative = true)[^1]
+                    except ThmError as error:
+                        echo formatThmError(error)
+                        raise
+                    check result.listValue[0].boolValue
+                    check result.listValue[1].boolValue
+                    check result.listValue[2].boolValue
+                    check result.listValue[3].boolValue
+                    check result.listValue[4].boolValue
+                    check result.listValue[5].boolValue
+                    check result.listValue[6].boolValue
+                    check result.listValue[7].boolValue
+                    check result.listValue[8].boolValue

@@ -861,10 +861,13 @@ proc validateParameters(self: var Parser, parsed: seq[Parameter],
 proc parseParameters(self: var Parser): seq[Parameter] =
     self.expect(TokenKind.LParen, "Expected '(' after the function name")
     var parsed: seq[Parameter] = @[]
+    skipSeparators(self)
     while self.tok.kind != TokenKind.RParen and self.tok.kind != TokenKind.Eof:
         parsed.add(self.parseParameter())
+        skipSeparators(self)
         if not self.match(TokenKind.Comma):
             break
+        skipSeparators(self)
         if self.tok.kind == TokenKind.RParen:
             break
     result = self.validateParameters(parsed, "Expected ')' after parameters")

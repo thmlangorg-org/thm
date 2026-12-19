@@ -1,0 +1,480 @@
+import _tls
+import socket
+
+"""
+this module exposes TLS through the SSLContext and SSLSocket classes, plus a
+TLSListener convenience layer for loopback streams.
+SSLSocket wraps a native socket (from the socket module) and runs OpenSSL over
+its file descriptor.
+"""
+
+# ---------------------------------------------------------------------------
+# constants
+# ---------------------------------------------------------------------------
+
+PROTOCOL_TLS_CLIENT = 0
+PROTOCOL_TLS_SERVER = 1
+PROTOCOL_TLS = 2
+
+TLSv1_0 = 0x0301
+TLSv1_1 = 0x0302
+TLSv1_2 = 0x0303
+TLSv1_3 = 0x0304
+
+MINIMUM_SUPPORTED = 0
+MAXIMUM_SUPPORTED = 0
+
+VERIFY_NONE = 0
+VERIFY_PEER = 1
+VERIFY_FAIL_IF_NO_PEER_CERT = 2
+VERIFY_CLIENT_ONCE = 4
+
+CERT_NONE = VERIFY_NONE
+CERT_OPTIONAL = VERIFY_PEER
+CERT_REQUIRED = VERIFY_PEER
+
+OP_NO_COMPRESSION = 0x00020000
+OP_NO_TICKET = 0x00004000
+OP_CIPHER_SERVER_PREFERENCE = 0x00400000
+OP_NO_RENEGOTIATION = 0x40000000
+OP_LEGACY_SERVER_CONNECT = 0x00000004
+
+AF_INET = socket.AF_INET
+AF_INET6 = socket.AF_INET6
+SOCK_STREAM = socket.SOCK_STREAM
+IPPROTO_TCP = socket.IPPROTO_TCP
+
+# bangla constant aliases
+প্রোটোকল_ক্লায়েন্ট = PROTOCOL_TLS_CLIENT
+প্রোটোকল_সার্ভার = PROTOCOL_TLS_SERVER
+প্রোটোকল_ডিফল্ট = PROTOCOL_TLS
+
+যাচাই_কিছু_না = VERIFY_NONE
+যাচাই_পিয়ার = VERIFY_PEER
+যাচাই_পিয়ার_না_হলে_ব্যর্থ = VERIFY_FAIL_IF_NO_PEER_CERT
+
+# ---------------------------------------------------------------------------
+# exception aliases (all derive from OSError / Exception through _tls)
+# ---------------------------------------------------------------------------
+
+class SSLError(OSError) do {}
+
+class SSLEOFError(SSLError) do {}
+
+class SSLSyscallError(SSLError) do {}
+
+class SSLCertVerificationError(SSLError) do {}
+
+error = SSLError
+EOFError = SSLEOFError
+syscall_error = SSLSyscallError
+cert_verification_error = SSLCertVerificationError
+
+# bangla exception aliases
+ত্রুটি = SSLError
+শেষ_ত্রুটি = SSLEOFError
+সার্টিফিকেট_যাচাই_ত্রুটি = SSLCertVerificationError
+
+
+# ---------------------------------------------------------------------------
+# SSLContext
+# ---------------------------------------------------------------------------
+
+class SSLContext(_tls.SSLContext) do{
+    func __init__(self, protocol: int = PROTOCOL_TLS_CLIENT) : none do{
+        super().__init__(protocol)
+    }
+
+    func set_verify(self, mode: int, depth: int = 100) : none do{
+        return super().set_verify(mode, depth)
+    }
+
+    func set_check_hostname(self, flag: bool) : none do{
+        return super().set_check_hostname(flag)
+    }
+
+    func load_verify_locations(self, cafile: str = "", capath: str = "", cadata: str | bytes | none = none) : none do{
+        return super().load_verify_locations(cafile, capath, cadata)
+    }
+
+    func load_default_certs(self) : none do{
+        return super().load_default_certs()
+    }
+
+    func load_cert_chain(self, certfile: str, keyfile: str = "") : none do{
+        if keyfile == "" do{
+            return super().load_cert_chain(certfile)
+        }
+        return super().load_cert_chain(certfile, keyfile)
+    }
+
+    func set_ciphers(self, ciphers: str) : none do{
+        return super().set_ciphers(ciphers)
+    }
+
+    func set_ciphersuites(self, suites: str) : none do{
+        return super().set_ciphersuites(suites)
+    }
+
+    func set_minimum_version(self, version: int) : none do{
+        return super().set_minimum_version(version)
+    }
+
+    func set_maximum_version(self, version: int) : none do{
+        return super().set_maximum_version(version)
+    }
+
+    func set_options(self, options: int) : none do{
+        return super().set_options(options)
+    }
+
+    func get_options(self) : int do{
+        return super().get_options()
+    }
+
+    func set_security_level(self, level: int) : none do{
+        return super().set_security_level(level)
+    }
+
+    func set_alpn_protocols(self, protocols: list) : none do{
+        return super().set_alpn_protocols(protocols)
+    }
+
+    func free(self) : none do{
+        return super().free()
+    }
+
+    func wrap_socket(self, sock: any, server_side: bool = false, server_hostname: str = "") : SSLSocket do{
+        if self._ctx == -1 do{
+            raise SSLError("TLS context is closed")
+        }
+        if not server_side and self.check_hostname and server_hostname == "" do{
+            raise ValueError("check_hostname requires server_hostname")
+        }
+        fd = _tls._socket_wrap(self._ctx, sock.fileno(), server_side, server_hostname)
+        result = SSLSocket(server_side, sock._family, sock._type, sock._proto, self, server_hostname)
+        result._fd = fd
+        result._raw_socket = sock
+        return result
+    }
+
+    @staticmethod
+    func create_default_context(cafile: str = "", capath: str = "") : SSLContext do{
+        ctx = SSLContext(PROTOCOL_TLS_CLIENT)
+        if cafile != "" or capath != "" do{
+            ctx.load_verify_locations(cafile, capath)
+        }
+        return ctx
+    }
+}
+
+
+# ---------------------------------------------------------------------------
+# SSLSocket
+# ---------------------------------------------------------------------------
+
+class SSLSocket(_tls.SSLSocket) do{
+    func __init__(self, server_side: bool = false, family: int = AF_INET, type: int = SOCK_STREAM, proto: int = IPPROTO_TCP, context: any = none, server_hostname: str = "") : none do{
+        super().__init__(server_side, family, type, proto, context, server_hostname)
+        self._owns_context = false
+    }
+
+    @staticmethod
+    func _adopt(native: any, server_side: bool = false, family: int = AF_INET, type: int = SOCK_STREAM, proto: int = IPPROTO_TCP, context: any = none, server_hostname: str = "") : SSLSocket do{
+        wrapped = SSLSocket(server_side, family, type, proto, context, server_hostname)
+        wrapped._fd = native._fd
+        native._fd = -1
+        wrapped._raw_socket = native._raw_socket
+        native._raw_socket = none
+        wrapped._owns_context = native._owns_context
+        native._owns_context = false
+        return wrapped
+    }
+
+    @staticmethod
+    func from_socket(sock: any, context: SSLContext, server_side: bool = false, server_hostname: str = "") : SSLSocket do{
+        if context == none do{
+            raise SSLError("an SSLContext is required")
+        }
+        return context.wrap_socket(sock, server_side, server_hostname)
+    }
+
+    func do_handshake(self) : none do{
+        return super().do_handshake()
+    }
+
+    func recv(self, bufsize: int) : bytes do{
+        return super().recv(bufsize)
+    }
+
+    func recv_all(self, limit: int = 1048576) : bytes do{
+        return super().recv_all(limit)
+    }
+
+    func send(self, data: str | bytes) : int do{
+        return super().send(data)
+    }
+
+    func sendall(self, data: str | bytes) : none do{
+        return super().sendall(data)
+    }
+
+    func shutdown(self) : none do{
+        return super().shutdown()
+    }
+
+    func close(self) : none do{
+        super().close()
+        if self._owns_context and self.context != none do{
+            self.context.free()
+            self._owns_context = false
+        }
+        return none
+    }
+
+    func fileno(self) : int do{
+        return super().fileno()
+    }
+
+    func version(self) : str do{
+        return super().version()
+    }
+
+    func cipher(self) : str do{
+        return super().cipher()
+    }
+
+    func getpeercert(self) : dict | none do{
+        return super().getpeercert()
+    }
+
+    func verify_result(self) : int do{
+        return super().verify_result()
+    }
+
+    func pending(self) : int do{
+        return super().pending()
+    }
+
+    func session_reused(self) : bool do{
+        return super().session_reused()
+    }
+
+    func server_name(self) : str | none do{
+        return super().server_name()
+    }
+
+    func selected_alpn_protocol(self) : str | none do{
+        return super().selected_alpn_protocol()
+    }
+
+    func check_verification(self) : none do{
+        return super().check_verification()
+    }
+
+    func connected(self) : bool do{
+        return super().connected()
+    }
+
+    func handshake_step(self) : bool do{
+        return super().handshake_step()
+    }
+
+    func recv_step(self, bufsize: int) : bytes | none do{
+        return super().recv_step(bufsize)
+    }
+
+    func write_step(self, data: str | bytes) : int do{
+        return super().write_step(data)
+    }
+
+    func set_blocking(self, flag: bool) : none do{
+        return super().set_blocking(flag)
+    }
+}
+
+
+# ---------------------------------------------------------------------------
+# TLSListener / connect / listen helpers
+# ---------------------------------------------------------------------------
+
+class TLSListener do{
+    func __init__(self, server_socket: any, context: SSLContext) : none do{
+        self._sock = server_socket
+        self.context = context
+    }
+
+    func accept(self) : SSLSocket do{
+        accepted = self._sock.accept()
+        client_socket = accepted[0]
+        stream = none
+        handshake_complete = false
+        try do{
+            stream = self.context.wrap_socket(client_socket, true, "")
+            stream.do_handshake()
+            handshake_complete = true
+            return stream
+        } finally do{
+            if not handshake_complete do{
+                if stream != none do{
+                    stream.close()
+                } else {
+                    client_socket.close()
+                }
+            }
+        }
+    }
+
+    func getsockname(self) : list do{
+        return self._sock.getsockname()
+    }
+
+    func close(self) : none do{
+        try do{
+            self._sock.close()
+        } finally do{
+            self.context.free()
+        }
+        return none
+    }
+}
+
+func connect(host: str, port: int, cafile: str = "", server_hostname: str = "") : SSLSocket do{
+    context = SSLContext(PROTOCOL_TLS_CLIENT)
+    raw = none
+    stream = none
+    connection_complete = false
+    try do{
+        if cafile != "" do{
+            context.load_verify_locations(cafile, "")
+        }
+        raw = socket.Socket(AF_INET, SOCK_STREAM)
+        raw.connect((host, port))
+        name = server_hostname
+        if name == "" do{
+            name = host
+        }
+        stream = context.wrap_socket(raw, false, name)
+        stream._owns_context = true
+        stream.do_handshake()
+        stream.check_verification()
+        connection_complete = true
+        return stream
+    } finally do{
+        if not connection_complete do{
+            if stream != none do{
+                stream.close()
+            } else {
+                if raw != none do{
+                    raw.close()
+                }
+                context.free()
+            }
+        }
+    }
+}
+
+func listen(host: str, port: int, certfile: str, keyfile: str, cafile: str = "") : TLSListener do{
+    context = SSLContext(PROTOCOL_TLS_SERVER)
+    raw = none
+    listener_complete = false
+    try do{
+        context.load_cert_chain(certfile, keyfile)
+        if cafile != "" do{
+            context.load_verify_locations(cafile, "")
+        }
+        raw = socket.Socket(AF_INET, SOCK_STREAM)
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        raw.bind((host, port))
+        raw.listen(5)
+        listener = TLSListener(raw, context)
+        listener_complete = true
+        return listener
+    } finally do{
+        if not listener_complete do{
+            if raw != none do{
+                raw.close()
+            }
+            context.free()
+        }
+    }
+}
+
+
+# ---------------------------------------------------------------------------
+# bangla class aliases
+# ---------------------------------------------------------------------------
+
+class প্রসঙ্গ(SSLContext) do{
+    func __init__(self, protocol: int = PROTOCOL_TLS_CLIENT) : none do{
+        super().__init__(protocol)
+    }
+}
+
+class সকেট(SSLSocket) do{
+    func __init__(self, server_side: bool = false, family: int = AF_INET, type: int = SOCK_STREAM, proto: int = IPPROTO_TCP, context: any = none, server_hostname: str = "") : none do{
+        super().__init__(server_side, family, type, proto, context, server_hostname)
+    }
+
+    @staticmethod
+    func _adopt(native: any, server_side: bool = false, family: int = AF_INET, type: int = SOCK_STREAM, proto: int = IPPROTO_TCP, context: any = none, server_hostname: str = "") : সকেট do{
+        wrapped = সকেট(server_side, family, type, proto, context, server_hostname)
+        wrapped._fd = native._fd
+        native._fd = -1
+        wrapped._raw_socket = native._raw_socket
+        native._raw_socket = none
+        wrapped._owns_context = native._owns_context
+        native._owns_context = false
+        return wrapped
+    }
+
+    func হ্যান্ডশেক_করুন(self) : none do{
+        return super().do_handshake()
+    }
+
+    func গ্রহণ_করুন(self, bufsize: int) : bytes do{
+        return super().recv(bufsize)
+    }
+
+    func সব_গ্রহণ_করুন(self, limit: int = 1048576) : bytes do{
+        return super().recv_all(limit)
+    }
+
+    func তথ্য_পাঠান(self, data: str | bytes) : int do{
+        return super().send(data)
+    }
+
+    func সব_তথ্য_পাঠান(self, data: str | bytes) : none do{
+        return super().sendall(data)
+    }
+
+    func বন্ধ_করুন(self) : none do{
+        return super().close()
+    }
+
+    func সংস্করণ(self) : str do{
+        return super().version()
+    }
+
+    func সাইফার(self) : str do{
+        return super().cipher()
+    }
+
+    func পিয়ার_সার্টিফিকেট(self) : dict | none do{
+        return super().getpeercert()
+    }
+
+    func যাচাই_ফল(self) : int do{
+        return super().verify_result()
+    }
+}
+
+func সংযোগ_করুন(host: str, port: int, cafile: str = "", server_hostname: str = "") : সকেট do{
+    stream = connect(host, port, cafile, server_hostname)
+    return সকেট._adopt(stream, stream._server_side, stream._family,
+        stream._type, stream._proto, stream.context, stream.server_hostname)
+}
+
+func শুনুন(host: str, port: int, certfile: str, keyfile: str, cafile: str = "") : TLSListener do{
+    return listen(host, port, certfile, keyfile, cafile)
+}

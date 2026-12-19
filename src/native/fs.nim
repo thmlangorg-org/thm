@@ -188,8 +188,9 @@ proc read_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
         thmError(m, "TypeError", "length must be an integer")
         return nil
 
-    if offset < 0 or length < 0:
-        thmError(m, "ValueError", "offset and length must be non-negative")
+    if offset < 0 or length < -1:
+        thmError(m, "ValueError",
+            "offset must be non-negative and length must be -1 or non-negative")
         return nil
     if offset > clonglong(high(int)):
         thmError(m, "ValueError", "offset is too large")
@@ -203,7 +204,9 @@ proc read_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
         if offset >= fileSize:
             return thmData(m, nil, 0)
 
-        let bytesToRead = min(length, clonglong(fileSize - offset))
+        let bytesToRead =
+            if length == -1: clonglong(fileSize - offset)
+            else: min(length, clonglong(fileSize - offset))
         let file = open(path,fmRead)
         defer : file.close()
 

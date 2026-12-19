@@ -30,7 +30,7 @@ suite "Native filesystem module":
                 else:
                     let repository = parentDir(parentDir(currentSourcePath()))
                     let source = repository / "src" / "native" / "fs.nim"
-                    let library = root / "fs.so"
+                    let library = root / "_fs.so"
                     let command = quoteShell(compiler) &
                         " c --app:lib --noMain:on --nimMainPrefix:thmFs" &
                         " --nimcache:" & quoteShell(root / "nimcache") &
@@ -59,6 +59,7 @@ suite "Native filesystem module":
                     setFilePermissions(permissionPath, {})
 
                     let main = root / "main.thm"
+                    copyFile(repository / "lib" / "fs.thm", root / "fs.thm")
                     writeFile(main, """
 import fs
 """ & "text_path = " & thmLiteral(textPath) & "\n" &
@@ -102,6 +103,8 @@ try do {
 binary_original = fs.read_buffer(binary_path, 0, 3)
 fs.append_buffer(binary_path, bytes([67, 0, 68]))
 binary_appended = fs.read_buffer(binary_path, 0, 6)
+default_read = fs.read_buffer(binary_path)
+offset_default_read = fs.read_buffer(binary_path, 3)
 partial_read = fs.read_buffer(binary_path, 3, 20)
 past_eof = fs.read_buffer(binary_path, 100, 2)
 large_length_error = false
@@ -128,25 +131,25 @@ try do {
 }
 negative_length_error = false
 try do {
-    fs.read_buffer(binary_path, 0, -1)
+    fs.read_buffer(binary_path, 0, -2)
 } except ValueError do {
     negative_length_error = true
 }
 
-fs.write_buffer(overwrite_path, 2, bytes([88, 89]))
-fs.write_buffer(overwrite_path, 6, bytes([90]))
-fs.write_buffer(overwrite_path, 9, bytes([81]))
-fs.write_buffer(overwrite_path, 0, bytes([]))
+fs.write_buffer(overwrite_path, bytes([88, 89]), 2)
+fs.write_buffer(overwrite_path, bytes([90]), 6)
+fs.write_buffer(overwrite_path, bytes([81]), 9)
+fs.write_buffer(overwrite_path, bytes([]), 0)
 overwrite_value = fs.read_buffer(overwrite_path, 0, 20)
 overwrite_size = fs.get_file_size(overwrite_path)
-fs.write_buffer(empty_write_path, 0, bytes([]))
+fs.write_buffer(empty_write_path, bytes([]), 0)
 empty_write_no_create = false
 try do {
     fs.get_file_size(empty_write_path)
 } except FileNotFoundError do {
     empty_write_no_create = true
 }
-fs.write_buffer(empty_write_path, 0, bytes([1]))
+fs.write_buffer(empty_write_path, bytes([1]), 0)
 empty_write_created = fs.get_file_size(empty_write_path) == 1
 
 missing_error = false
@@ -195,9 +198,9 @@ try do {
     text_value, text_size, text_appended, append_text_value,
     append_binary_value, empty_text_append, empty_binary_append_size,
     empty_file_read,
-    binary_nul_error, binary_original, binary_appended, partial_read,
-    past_eof, large_length, zero_read, negative_offset_error,
-    negative_length_error, overwrite_value, overwrite_size,
+    binary_nul_error, binary_original, binary_appended, default_read,
+    offset_default_read, partial_read, past_eof, large_length, zero_read,
+    negative_offset_error, negative_length_error, overwrite_value, overwrite_size,
     empty_write_no_create, empty_write_created, missing_error, write_os_error,
     append_text_os_error, append_buffer_os_error, permission_read_error,
     permission_write_error, invalid_utf8_error, large_length_error,
@@ -217,33 +220,35 @@ try do {
                     check result.listValue[8].boolValue
                     check result.listValue[9].bytesValue == "A\0B"
                     check result.listValue[10].bytesValue == "A\0BC\0D"
-                    check result.listValue[11].bytesValue == "C\0D"
-                    check result.listValue[12].bytesValue.len == 0
+                    check result.listValue[11].bytesValue == "A\0BC\0D"
+                    check result.listValue[12].bytesValue == "C\0D"
+                    check result.listValue[13].bytesValue == "C\0D"
                     check result.listValue[14].bytesValue.len == 0
-                    check result.listValue[15].boolValue
-                    check result.listValue[16].boolValue
-                    check result.listValue[17].bytesValue ==
+                    check result.listValue[16].bytesValue.len == 0
+                    check result.listValue[17].boolValue
+                    check result.listValue[18].boolValue
+                    check result.listValue[19].bytesValue ==
                         "abXYefZ\0\0Q"
-                    check result.listValue[18].intValue == 10
-                    check result.listValue[19].boolValue
-                    check result.listValue[20].boolValue
+                    check result.listValue[20].intValue == 10
                     check result.listValue[21].boolValue
                     check result.listValue[22].boolValue
                     check result.listValue[23].boolValue
                     check result.listValue[24].boolValue
+                    check result.listValue[25].boolValue
+                    check result.listValue[26].boolValue
                     if geteuid() != Uid(0):
-                        check result.listValue[25].boolValue
-                        check result.listValue[26].boolValue
-                    check result.listValue[27].boolValue
-                    when sizeof(int) >= sizeof(clonglong):
-                        check result.listValue[13].bytesValue == "A\0BC\0D"
-                        check not result.listValue[28].boolValue
-                        check result.listValue[29].bytesValue.len == 0
-                        check not result.listValue[30].boolValue
-                    else:
-                        check result.listValue[13].bytesValue.len == 0
+                        check result.listValue[27].boolValue
                         check result.listValue[28].boolValue
+                    check result.listValue[29].boolValue
+                    when sizeof(int) >= sizeof(clonglong):
+                        check result.listValue[15].bytesValue == "A\0BC\0D"
+                        check not result.listValue[30].boolValue
+                        check result.listValue[31].bytesValue.len == 0
+                        check not result.listValue[32].boolValue
+                    else:
+                        check result.listValue[15].bytesValue.len == 0
                         check result.listValue[30].boolValue
+                        check result.listValue[32].boolValue
             finally:
                 if fileExists(root / "restricted.dat"):
                     setFilePermissions(root / "restricted.dat",
