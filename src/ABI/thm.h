@@ -308,6 +308,7 @@ typedef struct thm_api {
     thm_value *(*args_at)(thm_args *args, int index);
     thm_value *(*args_receiver)(thm_args *args);
     int (*args_keyword_count)(thm_args *args);
+    /* Borrowed keyword name, valid only during the callback. */
     const char *(*args_keyword_name)(thm_args *args, int index);
     thm_value *(*args_keyword_value)(thm_args *args, int index);
 
@@ -475,7 +476,9 @@ static inline void thm_clear_error(thm_module *m) {
 
 /*
  * Read the error of the current call context. Returns 1 when an error is
- * set (and writes borrowed strings through any non-NULL out pointers),
+ * set (and writes borrowed strings through any non-NULL out pointers). The
+ * returned strings are valid until the callback returns or the next
+ * `thm_get_error` call for this module, whichever comes first.
  * 0 when none is set. Returns -1 when the host does not support it.
  */
 static inline int thm_get_error(thm_module *m, const char **exception_name,

@@ -20,6 +20,28 @@ suite "Lexer":
         check tokens[0].kind == TokenKind.If
         check tokens[1].kind == TokenKind.Identifier
 
+    test "validates Unicode code points in Bangla identifiers":
+        var lexer = newLexer("বাংলা_নাম১২ name বাংলা2", "test.thm")
+        let tokens = lexer.tokenize()
+        check tokens[0].kind == TokenKind.Identifier
+        check tokens[0].value == "বাংলা_নাম১২"
+        check tokens[1].kind == TokenKind.Identifier
+        check tokens[1].value == "name"
+        check tokens[2].kind == TokenKind.Identifier
+        check tokens[2].value == "বাংলা2"
+
+    test "rejects mixed-script and unsupported Bangla identifier characters":
+        for source in ["নামname", "নামالعربية", "নাম中文", "নাম🙂",
+                        "নাম\u0301", "নাম\u200d", "নাম\u200c", "\u09beনাম"]:
+            var lexer = newLexer(source, "test.thm")
+            expect NoStackError:
+                discard lexer.tokenize()
+
+    test "rejects malformed UTF-8":
+        var lexer = newLexer("\x80নাম", "test.thm")
+        expect NoStackError:
+            discard lexer.tokenize()
+
     test "rejects unterminated strings":
         var lexer = newLexer("\"hello", "test.thm")
         expect NoStackError:

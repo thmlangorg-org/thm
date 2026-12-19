@@ -1,6 +1,7 @@
 import ../ABI/thm_abi
 
 import os
+import std/unicode
 
 {.emit: "void thmFsNimMain(void);".}
 proc thmFsNimMain() {.cdecl, importc, nodecl.}
@@ -27,14 +28,22 @@ proc read_file(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
         return nil
     if not fileExists(path):
         let msg = cstring(path & " is not found")
-        thmError(m,"NotFoundError",msg)
+        thmError(m,"FileNotFoundError",msg)
         return nil
     
     try:
         let text = readFile(path)
+        if '\0' in text:
+            thmError(m, "ValueError",
+                "read_file only supports text without embedded NUL bytes; use read_buffer for binary data")
+            return nil
+        if validateUtf8(text) >= 0:
+            thmError(m, "ValueError",
+                "read_file contents must be valid UTF-8; use read_buffer for binary data")
+            return nil
         return thmString(m,cstring(text))
     except CatchableError as e :
-        thmError(m,"OsError",cstring(e.msg))
+        thmError(m,"OSError",cstring(e.msg))
         return nil
 
 
@@ -71,7 +80,7 @@ proc write_file(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
         writeFile(path,$content)
         return thmNone(m)
     except CatchableError as e :
-        thmError(m,"OsError",cstring(e.msg))
+        thmError(m,"OSError",cstring(e.msg))
         return nil
 
 
@@ -95,11 +104,6 @@ proc append_text(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
     if path.len == 0:
         thmError(m,"ValueError","file path is empty")
         return nil
-    if not fileExists(path):
-        let msg = cstring(path & " not found")
-        thmError(m,"NotFoundError",msg)
-        return nil
-    
     let content = thmArgString(m,args,1, addr ok)
 
     if ok == 0:
@@ -113,7 +117,7 @@ proc append_text(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
         file.write(content)
         return thmNone(m)
     except CatchableError as e :
-        thmError(m,"OsError",cstring(e.msg))
+        thmError(m,"OSError",cstring(e.msg))
         return nil
 
 proc get_file_size(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
@@ -138,14 +142,14 @@ proc get_file_size(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
         return nil
     if not fileExists(path):
         let msg = cstring(path & " is not found")
-        thmError(m,"NotFoundError",msg)
+        thmError(m,"FileNotFoundError",msg)
         return nil
     
     try:
         let size = getFileSize(path).int64
         return thmInt(m,clonglong(size))
     except CatchableError as e :
-        thmError(m,"OsError",cstring(e.msg))
+        thmError(m,"OSError",cstring(e.msg))
         return nil
 
 
@@ -169,7 +173,7 @@ proc read_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
         return nil
     if not fileExists(path):
         let msg = cstring(path & " is not found")
-        thmError(m,"NotFoundError",msg)
+        thmError(m,"FileNotFoundError",msg)
         return nil
 
     let offset = thmArgInt(m,args,1, addr ok)
@@ -187,18 +191,26 @@ proc read_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
     if offset < 0 or length < 0:
         thmError(m, "ValueError", "offset and length must be non-negative")
         return nil
+    if offset > clonglong(high(int)):
+        thmError(m, "ValueError", "offset is too large")
+        return nil
     if length > clonglong(high(int)):
         thmError(m, "ValueError", "length is too large")
         return nil
 
     try:
+        let fileSize = getFileSize(path)
+        if offset >= fileSize:
+            return thmData(m, nil, 0)
+
+        let bytesToRead = min(length, clonglong(fileSize - offset))
         let file = open(path,fmRead)
         defer : file.close()
 
         file.setFilePos(offset)
 
         var buffer: seq[byte]
-        buffer.setLen(int(length))
+        buffer.setLen(int(bytesToRead))
 
         let bytesRead =
             if buffer.len == 0: 0
@@ -210,7 +222,7 @@ proc read_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
         let data = if buffer.len == 0: nil else: addr buffer[0]
         return thmData(m, data, csize_t(buffer.len))
     except CatchableError as e :
-        thmError(m,"OsError",cstring(e.msg))
+        thmError(m,"OSError",cstring(e.msg))
         return nil
 
 
@@ -247,6 +259,11 @@ proc write_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
     if bufferLength > csize_t(high(int)):
         thmError(m, "ValueError", "buffer is too large")
         return nil
+    if offset > clonglong(high(int)):
+        thmError(m, "ValueError", "offset is too large")
+        return nil
+    if bufferLength == 0:
+        return thmNone(m)
 
     try:
         let file = open(path,
@@ -258,7 +275,7 @@ proc write_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
             raise newException(IOError, "could not write the entire buffer")
         return thmNone(m)
     except CatchableError as e:
-        thmError(m, "OsError", cstring(e.msg))
+        thmError(m, "OSError", cstring(e.msg))
         return nil
 
 proc append_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
@@ -279,11 +296,6 @@ proc append_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
     if path.len == 0:
         thmError(m,"ValueError","file path is empty")
         return nil
-    if not fileExists(path):
-        let msg = cstring(path & " not found")
-        thmError(m,"NotFoundError",msg)
-        return nil
-
     var bufferLength: csize_t = 0
     let buffer = thmBytes(m, thmArgsAt(m, args, 1), addr bufferLength)
     if buffer == nil:
@@ -297,13 +309,14 @@ proc append_buffer(m: ptr ThmModule,args: ptr ThmArgs): ptr ThmValue {.cdecl.}=
         let file = open(path,fmAppend)
         defer : file.close()
 
-        let bytesWritten = file.writeBuffer(buffer, int(bufferLength))
-        if bytesWritten != int(bufferLength):
-            raise newException(IOError, "could not write the entire buffer")
+        if bufferLength > 0:
+            let bytesWritten = file.writeBuffer(buffer, int(bufferLength))
+            if bytesWritten != int(bufferLength):
+                raise newException(IOError, "could not write the entire buffer")
 
         return thmNone(m)
     except CatchableError as e :
-        thmError(m,"OsError",cstring(e.msg))
+        thmError(m,"OSError",cstring(e.msg))
         return nil
 
 proc thmModuleInit(module: ptr ThmModule): cint

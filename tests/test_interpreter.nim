@@ -22,6 +22,44 @@ backendRegistry.registerBuildinFunction("backend_add",
         intValue(arguments[0].intValue + arguments[1].intValue))
 
 suite "Interpreter":
+    test "generators resume in their owning interpreter":
+        let first = newInterpreter("first.thm")
+        let second = newInterpreter("second.thm")
+        discard first.interpretSource("""
+counter = 1
+func generate() do {
+    global counter
+    yield counter
+    counter = counter + 1
+    yield counter
+}
+generator = generate()
+""", "first.thm")
+        discard second.interpretSource("""
+counter = 100
+func generate() do {
+    global counter
+    yield counter
+    counter = counter + 1
+    yield counter
+}
+generator = generate()
+""", "second.thm")
+        second.globals.define("first_generator",
+            first.globals.lookup("generator").value)
+
+        check second.interpretSource("next(generator)\n", "second.thm")[^1].intValue == 100
+        check second.interpretSource("next(generator)\n", "second.thm")[^1].intValue == 101
+        check second.interpretSource("next(first_generator)\n", "second.thm")[^1].intValue == 1
+        check first.interpretSource("next(generator)\n", "first.thm")[^1].intValue == 2
+        check first.globals.lookup("counter").value.intValue == 2
+        check second.globals.lookup("counter").value.intValue == 101
+
+        first.shutdown()
+        expect CatchableError:
+            discard second.interpretSource("next(first_generator)\n", "second.thm")
+        second.shutdown()
+
     test "arithmetic and variables":
         let results = runSource("""
 x = 10

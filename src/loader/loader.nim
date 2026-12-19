@@ -232,7 +232,8 @@ proc unloadNativeModule*(path: string) =
 
 proc unloadAllNativeModules*() =
     ## Runs finalizers and releases module-owned handles for every loaded
-    ## native module. Called at interpreter shutdown.
+    ## native module. This is process-level teardown, not per-interpreter
+    ## cleanup.
     var keys: seq[string] = @[]
     for key in loadedNativeModules.keys:
         keys.add(key)
@@ -242,40 +243,48 @@ proc unloadAllNativeModules*() =
 const NativeLibrarySuffixes* = [NativeLibrarySuffix]
 
 type
+    ModulePathKind* = enum
+        mpkStdlib, mpkSitePkg, mpkUser
+    ModuleSearchPath* = object
+        kind*: ModulePathKind
+        path*: string
     ModuleLoader* = object
-        searchPaths*: seq[string]
+        paths*: seq[ModuleSearchPath]
         ## directory of the script being run; used as the first search root
         baseDirectory*: string
 
-proc defaultModuleSearchPaths*(): seq[string] =
-    ## Shared libraries available to every Thm program, followed by libraries
-    ## shipped next to the executable. The importing file's directory is
-    ## checked separately and takes precedence over these paths.
-    let homeLibrary = getHomeDir() / ".thm" / "lib"
-    let executableLibrary = getAppDir() / "lib"
-    for path in [homeLibrary, executableLibrary]:
-        let absolute = absolutePath(path)
-        if absolute notin result:
-            result.add(absolute)
-
-proc newModuleLoader*(searchPaths: openArray[string] = []): ModuleLoader =
-    var paths: seq[string] = @[]
-    for path in defaultModuleSearchPaths():
-        let absolute = absolutePath(path)
-        if absolute notin paths:
-            paths.add(absolute)
-    for path in searchPaths:
-        let absolute = if path.len > 0: absolutePath(path) else: getCurrentDir()
-        if absolute notin paths:
-            paths.add(absolute)
-    ModuleLoader(searchPaths: paths, baseDirectory: getCurrentDir())
-
-proc addSearchPath*(loader: var ModuleLoader, path: string) =
+proc addPath(loader: var ModuleLoader, kind: ModulePathKind, path: string) =
     if path.len == 0:
         return
     let absolute = absolutePath(path)
-    if absolute notin loader.searchPaths:
-        loader.searchPaths.add(absolute)
+    for existing in loader.paths:
+        if existing.path == absolute:
+            return
+    loader.paths.add(ModuleSearchPath(kind: kind, path: absolute))
+
+proc defaultModuleSearchPaths*(): seq[ModuleSearchPath] =
+    ## Search roots are grouped by purpose. Standard library roots take
+    ## precedence over installed site packages and caller-provided paths.
+    let homeThm = getHomeDir() / ".thm"
+    for path in [getAppDir() / "stdlib", getAppDir() / "lib"]:
+        result.add(ModuleSearchPath(kind: mpkStdlib, path: absolutePath(path)))
+    for path in [homeThm / "site-packages", homeThm / "lib"]:
+        result.add(ModuleSearchPath(kind: mpkSitePkg, path: absolutePath(path)))
+
+proc newModuleLoader*(searchPaths: openArray[string] = []): ModuleLoader =
+    result.baseDirectory = getCurrentDir()
+    for entry in defaultModuleSearchPaths():
+        result.addPath(entry.kind, entry.path)
+    for path in searchPaths:
+        result.addPath(mpkUser, if path.len > 0: path else: getCurrentDir())
+
+proc addSearchPath*(loader: var ModuleLoader, path: string) =
+    loader.addPath(mpkUser, path)
+
+proc searchPaths*(loader: ModuleLoader): seq[string] =
+    ## Flattened paths for consumers that need to enumerate search roots.
+    for entry in loader.paths:
+        result.add(entry.path)
 
 proc moduleCandidates(directory, moduleName: string): seq[string] =
     ## Probes `<dir>/a/b.thm`, platform-native libraries, other supported
@@ -302,6 +311,15 @@ proc isInside*(path, directory: string): bool =
     let root = absolutePath(directory)
     absolute == root or absolute.startsWith(root & $DirSep)
 
+proc allowsNativePath*(loader: ModuleLoader, path: string): bool =
+    ## Native modules under configured standard-library and site-package
+    ## roots are trusted runtime components; user roots remain gated.
+    let absolute = canonicalPath(path)
+    for entry in loader.paths:
+        if entry.kind in {mpkStdlib, mpkSitePkg} and
+                isInside(absolute, canonicalPath(entry.path)):
+            return true
+
 proc resolveFrom*(loader: ModuleLoader, moduleName, directory: string): string =
     for candidate in moduleCandidates(directory, moduleName):
         if fileExists(candidate):
@@ -321,8 +339,8 @@ proc resolve*(loader: ModuleLoader, moduleName: string,
     var roots: seq[string] = @[]
     if directory.len > 0:
         roots.add(directory)
-    for searchPath in loader.searchPaths:
-        roots.add(searchPath)
+    for searchPath in loader.paths:
+        roots.add(searchPath.path)
     for root in roots:
         let found = loader.resolveFrom(moduleName, root)
         if found.len > 0:

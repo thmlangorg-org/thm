@@ -23,8 +23,9 @@ export values
 export errors
 
 proc shutdownRuntime*() =
-    ## Runtime shutdown: runs native module finalizers, releases module-owned
-    ## value handles and closes native libraries. Safe to call more than once.
+    ## Process-level shutdown: runs native module finalizers, releases
+    ## module-owned value handles and closes native libraries. Safe to call
+    ## more than once. runFile/runSource leave this to their process owner.
     moduleLoader.unloadAllNativeModules()
 
 proc runFile*(path: string, modulePaths: openArray[string] = [],
@@ -32,7 +33,6 @@ proc runFile*(path: string, modulePaths: openArray[string] = [],
               allowNative = false): seq[Value] =
     ## Runs a `.thm` file and returns the value of each top-level statement.
     ## Parse -> semantic validation (with source text) -> execute.
-    defer: shutdownRuntime()
     let source = readFile(path)
     var interpreter = newInterpreter(path, modulePaths, scriptArgs,
                                      allowNative = allowNative)
@@ -49,7 +49,6 @@ proc runSource*(source: string, filePath = "<string>",
     ## Runs source text with a fresh interpreter (used by tests/examples).
     ## Uses the same parse -> semantic validation -> execute pipeline as
     ## `runFile` so both public entry points reject the same invalid programs.
-    defer: shutdownRuntime()
     var interpreter = newInterpreter(filePath, modulePaths, scriptArgs,
                                      allowNative = allowNative)
     var lexer = newLexer(source, filePath)

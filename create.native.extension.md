@@ -247,6 +247,27 @@ nim c --app:lib --noMain:on --nimMainPrefix:thmOs \
 portable common subset, not a drop-in implementation of every CPython `os`
 function or its platform-specific behavior.
 
+## Built-in `fs` module
+
+The native filesystem module in `src/native/fs.nim` exposes `read_file`,
+`write_file`, `append_text`, `read_buffer`, `write_buffer`, `append_buffer`,
+and `get_file_size`. `read_file` and the text-writing functions are for
+UTF-8 text without embedded NUL bytes. `read_file` rejects invalid UTF-8 and
+NUL bytes. Text-writing arguments must also be NUL-free because the string ABI
+passes them as NUL-terminated strings. The API does not perform encoding
+conversion. Missing files raise `FileNotFoundError`; other filesystem
+failures raise `OSError`. Use `read_buffer`/`write_buffer`/`append_buffer` for
+arbitrary bytes, including embedded NULs. Both append functions create a
+missing file when its parent directory exists.
+
+`read_buffer(path, offset, length)` requires non-negative values that fit in a
+Nim `int`. It returns up to `length` bytes, so reads that reach or pass EOF
+return the available bytes or an empty buffer; zero-length reads are safe.
+`write_buffer(path, offset, data)` overwrites from `offset` without truncating
+later contents. Writing beyond EOF extends the file and the intervening gap
+reads as zero bytes. An empty buffer is a no-op and does not create a missing
+file. Use `write_file` when the intent is to replace/truncate a text file.
+
 ## Built-in `socket` module
 
 The native socket extension can be built with:
@@ -333,17 +354,25 @@ print(greet.greet("Thm"))
 Keep `greet.so` and `demo.thm` in the same directory, then run:
 
 ```sh
-./thm demo.thm
+./thm --allow-native demo.thm
 ```
 
 Or use a library in another directory:
 
 ```sh
-thm -I /path/to/native/modules demo.thm
+thm --allow-native -I /path/to/native/modules demo.thm
 ```
 
-The loader checks the importing script's directory first, then `~/.thm/lib`,
-`lib/` next to the executable, and the `-I` paths. For `import greet`, the
+Native modules under the configured standard-library roots (`stdlib/` and
+`lib/` next to the executable) and site-package roots (`~/.thm/site-packages`
+and the legacy `~/.thm/lib`) load without the flag. Modules beside a script or
+in user-provided `-I` directories require `--allow-native`; native code
+executes in the interpreter process, so only load trusted extensions.
+
+The loader checks the importing script's directory first, then standard
+libraries in `stdlib/` and `lib/` next to the executable, site packages in
+`~/.thm/site-packages` and the legacy `~/.thm/lib`, and user paths from `-I`.
+For `import greet`, the
 platform suffixes `.so`, `.dylib`, `.dll` are searched, with the platform's
 suffix first. If `greet.thm` exists in the same directory, it is resolved
 before a native library. A native library is loaded and initialized once per

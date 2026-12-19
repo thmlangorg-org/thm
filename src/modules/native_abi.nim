@@ -91,6 +91,8 @@ type
     CallContext = ref object
         errorName: string
         errorMessage: string
+        errorNameBuffer: string
+        errorMessageBuffer: string
 
     ## Lifecycle states of a native module (see thm.h).
     ModuleState* = enum
@@ -111,8 +113,10 @@ type
         refs: int
         released: bool
         owner: ThmModuleBuilder   # module that created the handle (nil = host)
-        reprCache: cstring
-        typeCache: cstring
+        stringCache: string
+        stringCacheReady: bool
+        reprCache: string
+        typeCache: string
 
     NativeClassObj = ref object
         klass: ClassObj
@@ -130,6 +134,8 @@ type
         ## outside any callback).
         pendingErrorName*: string
         pendingErrorMessage*: string
+        pendingErrorNameBuffer: string
+        pendingErrorMessageBuffer: string
         lookup*: proc(name: string): Value
         ## The `thm_module` handle passed to `thm_module_init`.
         modulePtr: ThmModuleHandle
@@ -234,7 +240,6 @@ var liveClassPtrs: seq[ThmClassHandle] = @[]
 var liveModules = initTable[ThmModuleHandle, ThmModuleBuilder]()
 var liveBuilders: seq[ThmModuleBuilder] = @[]
 var liveArgs = initTable[ThmArgsHandle, NativeArgsObj]()
-var liveStrings: seq[string] = @[]
 var liveClasses: seq[NativeClassObj] = @[]
 ## Live class handles in creation order; released when the defining module is
 ## unloaded (the C struct is removed from `classSlots` and `liveClassPtrs`).
@@ -246,6 +251,7 @@ var builderStack {.threadvar.}: seq[ThmModuleBuilder]
 ## shared state.
 var abiHostThread: int = 0
 var abiHostThreadSet: bool = false
+const EmptyBorrowedByte = "\0"
 
 proc bindHostThread() = 
     if not abiHostThreadSet:
@@ -261,7 +267,7 @@ var currentModuleBuilder {.threadvar.}: ThmModuleBuilder
 
 ## Hook installed by the interpreter so native code can create exception
 ## values backed by the real built-in exception classes.
-var exceptionLookup*: proc(name: string): Value = nil
+var exceptionLookup* {.threadvar.}: proc(name: string): Value
 
 proc moduleOf(m: ThmModuleHandle): ThmModuleBuilder
 
@@ -299,14 +305,6 @@ proc valueOf(handle: ThmValueHandle): Value =
 
 proc isValidValue(handle: ThmValueHandle): bool =
     valueSlot(handle) != nil
-
-proc internString(text: string): cstring =
-    ## Keeps a host-owned C string alive for the process lifetime (used for
-    ## repr/type-name caches and error messages). Deliberate: the ABI promises
-    ## borrowed pointers (value_as_string, repr, type_name, get_error) whose
-    ## lifetime is not tied to a call or a handle.
-    liveStrings.add(text)
-    cstring(liveStrings[^1])
 
 proc newValueHandle(value: Value, owner: ThmModuleBuilder = nil): ThmValueHandle =
     let actualOwner = if owner != nil: owner else: ownerForNewHandle()
@@ -361,7 +359,6 @@ proc reportError(builder: ThmModuleBuilder, exceptionName, message: string) =
     ## on a wrong thread the error is kept in the host-level diagnostic list.
     if builder != nil:
         if not threadMatches(builder):
-            liveStrings.add(exceptionName & ": " & message)
             return
         let context = currentContext(builder)
         if context != nil:
@@ -370,8 +367,6 @@ proc reportError(builder: ThmModuleBuilder, exceptionName, message: string) =
         else:
             builder.pendingErrorName = exceptionName
             builder.pendingErrorMessage = message
-    else:
-        liveStrings.add(exceptionName & ": " & message)
 
 # ---- error context -----------------------------------------------------------
 #
@@ -794,7 +789,7 @@ proc apiModuleName(m: ThmModuleHandle): cstring {.cdecl.} =
         result = nil
         let builder = moduleOf(m)
         if builder != nil:
-            result = internString(builder.name)
+            result = cstring(builder.name)
 
 proc apiSetError(m: ThmModuleHandle, exceptionName, message: cstring) {.cdecl.} =
     abiVoid(m):
@@ -825,9 +820,23 @@ proc apiGetError(m: ThmModuleHandle, exceptionName, message: ptr cstring): cint 
             name = builder.pendingErrorName
             text = builder.pendingErrorMessage
         if exceptionName != nil:
-            exceptionName[] = if name.len > 0: internString(name) else: nil
+            if name.len == 0:
+                exceptionName[] = nil
+            elif context != nil:
+                context.errorNameBuffer = name
+                exceptionName[] = cstring(context.errorNameBuffer)
+            else:
+                builder.pendingErrorNameBuffer = name
+                exceptionName[] = cstring(builder.pendingErrorNameBuffer)
         if message != nil:
-            message[] = if text.len > 0: internString(text) else: nil
+            if text.len == 0:
+                message[] = nil
+            elif context != nil:
+                context.errorMessageBuffer = text
+                message[] = cstring(context.errorMessageBuffer)
+            else:
+                builder.pendingErrorMessageBuffer = text
+                message[] = cstring(builder.pendingErrorMessageBuffer)
         result = if name.len > 0 or text.len > 0: cint(1) else: cint(0)
 
 proc apiExportValue(m: ThmModuleHandle, name: cstring, value: ThmValueHandle) {.cdecl.} =
@@ -1131,12 +1140,9 @@ proc apiValueBytes(value: ThmValueHandle, length: ptr csize_t): pointer {.cdecl.
         ## still returns a valid (non-NULL) pointer with length 0.
         ## `stringValue` may return an empty Nim string whose data pointer is
         ## NULL; running text from thm_data may be empty too. Build a safe
-        ## borrowed pointer: copy into a small host buffer when empty.
+        ## borrowed pointer backed by static storage when empty.
         if text.len == 0:
-            var empty = newString(1)
-            empty[0] = '\0'
-            liveStrings.add(empty)
-            result = cast[pointer](cstring(liveStrings[^1]))
+            result = cast[pointer](cstring(EmptyBorrowedByte))
         else:
             result = cast[pointer](unsafeAddr text[0])
 
@@ -1350,11 +1356,14 @@ proc apiValueAsString(value: ThmValueHandle, ok: ptr cint): cstring {.cdecl.} =
         let slot = valueSlot(value)
         if slot == nil or slot.value.kind notin {vkString, vkBytes}: return
         if ok != nil: ok[] = 1
-        ## Empty strings still return a valid (empty) C string pointer.
-        result = internString(if slot.value.kind == vkString:
-                                  slot.value.stringValue
-                              else:
-                                  slot.value.bytesValue)
+        if not slot.stringCacheReady:
+            let text = if slot.value.kind == vkString:
+                           slot.value.stringValue
+                       else:
+                           slot.value.bytesValue
+            slot.stringCache = if text.len == 0: "\0" else: text
+            slot.stringCacheReady = true
+        result = cstring(slot.stringCache)
 
 proc apiValueRepr(value: ThmValueHandle): cstring {.cdecl.} =
     abiBodyNoModule:
@@ -1365,9 +1374,9 @@ proc apiValueRepr(value: ThmValueHandle): cstring {.cdecl.} =
         let slot = valueSlot(value)
         if slot == nil:
             return
-        if slot.reprCache == nil:
-            slot.reprCache = internString(repr(slot.value))
-        result = slot.reprCache
+        if slot.reprCache.len == 0:
+            slot.reprCache = repr(slot.value)
+        result = cstring(slot.reprCache)
 
 proc apiValueTypeName(value: ThmValueHandle): cstring {.cdecl.} =
     abiBodyNoModule:
@@ -1378,9 +1387,9 @@ proc apiValueTypeName(value: ThmValueHandle): cstring {.cdecl.} =
         let slot = valueSlot(value)
         if slot == nil:
             return
-        if slot.typeCache == nil:
-            slot.typeCache = internString(typeName(slot.value))
-        result = slot.typeCache
+        if slot.typeCache.len == 0:
+            slot.typeCache = typeName(slot.value)
+        result = cstring(slot.typeCache)
 
 proc apiValueCompare(left, right: ThmValueHandle): cint {.cdecl.} =
     abiBodyNoModule:
@@ -1526,7 +1535,7 @@ proc apiArgsKeywordName(args: ThmArgsHandle, index: cint): cstring {.cdecl.} =
         let context = argsContext(args)
         if context == nil or index < 0 or int(index) >= context.keywords.len:
             return
-        result = internString(context.keywords[int(index)].name)
+        result = cstring(context.keywords[int(index)].name)
 
 proc apiArgsKeywordValue(args: ThmArgsHandle, index: cint): ThmValueHandle {.cdecl.} =
     abiBodyNoModule:

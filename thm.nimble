@@ -25,6 +25,7 @@ task test, "Run all test suites":
   exec "nim c -r --nimcache:nimcache/test_imports --out:tests/test_imports tests/test_imports.nim"
   exec "nim c -r -d:nimCallDepthLimit=10000 --nimcache:nimcache/test_fixes --out:tests/test_fixes tests/test_fixes.nim"
   exec "nim c -r --nimcache:nimcache/test_native_abi --out:tests/test_native_abi tests/test_native_abi.nim"
+  exec "nim c -r --nimcache:nimcache/test_native_fs --out:tests/test_native_fs tests/test_native_fs.nim"
   exec "nim c --nimcache:nimcache/thm_cli --out:src/thm src/thm.nim"
   exec "nim c --nimcache:nimcache/thm_lsp --out:src/thmlsp src/thmlsp.nim"
   when defined(windows):

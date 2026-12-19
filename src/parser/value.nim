@@ -133,6 +133,7 @@ type
         state*: RootRef
         ## user-visible generator name for repr / errors
         name*: string
+        owner*: RootRef
         ## true once the generator can never yield again (finished/closed)
         exhausted*: bool
 

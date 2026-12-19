@@ -34,15 +34,16 @@ type
     BuiltinHooks* = object
         ## Hooks installed by the interpreter so built-ins can reach runtime
         ## facilities without importing the interpreter (no import cycle).
-        typeNameOf*: proc(value: Value): string
-        makeIterator*: proc(value: Value): seq[Value]
-        caseOf*: proc(value: Value, candidate: Value): bool
-        attributeOf*: proc(value: Value, name: string): Value
-        setAttributeOf*: proc(value: Value, name: string, newValue: Value)
-        nextValue*: proc(value: Value): Value
-        iterValue*: proc(value: Value): Value
+        typeNameOf*: proc(interpreter: RootRef, value: Value): string
+        makeIterator*: proc(interpreter: RootRef, value: Value): seq[Value]
+        caseOf*: proc(interpreter: RootRef, value: Value, candidate: Value): bool
+        attributeOf*: proc(interpreter: RootRef, value: Value, name: string): Value
+        setAttributeOf*: proc(interpreter: RootRef, value: Value, name: string,
+                              newValue: Value)
+        nextValue*: proc(interpreter: RootRef, value: Value): Value
+        iterValue*: proc(interpreter: RootRef, value: Value): Value
         ## raises a Thm exception (used to propagate errors out of iterator bodies)
-        raiseOf*: proc(exceptionName, message: string)
+        raiseOf*: proc(interpreter: RootRef, exceptionName, message: string)
 
 var hooks*: BuiltinHooks
 
@@ -302,7 +303,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                 fail("MemoryError", "bytes object is too large")
             return bytesValue(repeat('\0', count))
         var raw = ""
-        let items = hooks.makeIterator(source)
+        let items = hooks.makeIterator(api, source)
         if items.len > MaxRangeLength:
             fail("MemoryError", "bytes object is too large")
         for item in items:
@@ -415,7 +416,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                                  keywords: seq[tuple[name: string, value: Value]]): Value =
         expectNoKeywords("type", keywords)
         expectCount("type", arguments, 1, 1)
-        return stringValue(hooks.typeNameOf(arguments[0]))
+        return stringValue(hooks.typeNameOf(api, arguments[0]))
     )
 
     result.register("isinstance", proc(api: RootRef, arguments: seq[Value],
@@ -425,10 +426,10 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         let candidate = arguments[1]
         if candidate.kind == vkTuple:
             for item in candidate.tupleValue:
-                if hooks.caseOf(arguments[0], item):
+                if hooks.caseOf(api, arguments[0], item):
                     return boolValue(true)
             return boolValue(false)
-        boolValue(hooks.caseOf(arguments[0], candidate)))
+        boolValue(hooks.caseOf(api, arguments[0], candidate)))
 
     result.register("abs", proc(api: RootRef, arguments: seq[Value],
                                 keywords: seq[tuple[name: string, value: Value]]): Value =
@@ -485,8 +486,8 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         if arguments.len == 0:
             fail("TypeError", "min() expected at least 1 argument, got 0")
         let items =
-            if arguments.len == 1: hooks.makeIterator(arguments[0])
-            else: hooks.makeIterator(tupleValue(arguments))
+            if arguments.len == 1: hooks.makeIterator(api, arguments[0])
+            else: hooks.makeIterator(api, tupleValue(arguments))
         if items.len == 0:
             fail("ValueError", "min() arg is an empty sequence")
         var best = items[0]
@@ -501,8 +502,8 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         if arguments.len == 0:
             fail("TypeError", "max() expected at least 1 argument, got 0")
         let items =
-            if arguments.len == 1: hooks.makeIterator(arguments[0])
-            else: hooks.makeIterator(tupleValue(arguments))
+            if arguments.len == 1: hooks.makeIterator(api, arguments[0])
+            else: hooks.makeIterator(api, tupleValue(arguments))
         if items.len == 0:
             fail("ValueError", "max() arg is an empty sequence")
         var best = items[0]
@@ -515,7 +516,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                                 keywords: seq[tuple[name: string, value: Value]]): Value =
         expectNoKeywords("sum", keywords)
         expectCount("sum", arguments, 1, 2)
-        let items = hooks.makeIterator(arguments[0])
+        let items = hooks.makeIterator(api, arguments[0])
         var total: Value
         if arguments.len == 2:
             total = arguments[1]
@@ -537,7 +538,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
     result.register("sorted", proc(api: RootRef, arguments: seq[Value],
                                    keywords: seq[tuple[name: string, value: Value]]): Value =
         expectCount("sorted", arguments, 1, 1)
-        var items = hooks.makeIterator(arguments[0])
+        var items = hooks.makeIterator(api, arguments[0])
         var reverse = false
         for keyword in keywords:
             if keyword.name == "reverse":
@@ -552,7 +553,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                                       keywords: seq[tuple[name: string, value: Value]]): Value =
         expectNoKeywords("enumerate", keywords)
         expectCount("enumerate", arguments, 1, 2)
-        let items = hooks.makeIterator(arguments[0])
+        let items = hooks.makeIterator(api, arguments[0])
         var start = 0
         if arguments.len == 2:
             start = asInt(arguments[1], "enumerate() start")
@@ -568,7 +569,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
             return listValue(@[])
         var sequences: seq[seq[Value]] = @[]
         for argument in arguments:
-            sequences.add(hooks.makeIterator(argument))
+            sequences.add(hooks.makeIterator(api, argument))
         var length = sequences[0].len
         for sequence in sequences:
             length = min(length, sequence.len)
@@ -584,7 +585,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                                 keywords: seq[tuple[name: string, value: Value]]): Value =
         expectNoKeywords("any", keywords)
         expectCount("any", arguments, 1, 1)
-        for item in hooks.makeIterator(arguments[0]):
+        for item in hooks.makeIterator(api, arguments[0]):
             if truthy(item):
                 return boolValue(true)
         boolValue(false))
@@ -593,7 +594,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                                 keywords: seq[tuple[name: string, value: Value]]): Value =
         expectNoKeywords("all", keywords)
         expectCount("all", arguments, 1, 1)
-        for item in hooks.makeIterator(arguments[0]):
+        for item in hooks.makeIterator(api, arguments[0]):
             if not truthy(item):
                 return boolValue(false)
         boolValue(true))
@@ -602,7 +603,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                                      keywords: seq[tuple[name: string, value: Value]]): Value =
         expectNoKeywords("reversed", keywords)
         expectCount("reversed", arguments, 1, 1)
-        var items = hooks.makeIterator(arguments[0])
+        var items = hooks.makeIterator(api, arguments[0])
         algorithm.reverse(items)
         listValue(items))
 
@@ -612,7 +613,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectCount("list", arguments, 0, 1)
         if arguments.len == 0:
             return listValue(@[])
-        listValue(hooks.makeIterator(arguments[0])))
+        listValue(hooks.makeIterator(api, arguments[0])))
 
     result.register("tuple", proc(api: RootRef, arguments: seq[Value],
                                   keywords: seq[tuple[name: string, value: Value]]): Value =
@@ -620,7 +621,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectCount("tuple", arguments, 0, 1)
         if arguments.len == 0:
             return tupleValue(@[])
-        tupleValue(hooks.makeIterator(arguments[0])))
+        tupleValue(hooks.makeIterator(api, arguments[0])))
 
     result.register("set", proc(api: RootRef, arguments: seq[Value],
                                 keywords: seq[tuple[name: string, value: Value]]): Value =
@@ -628,7 +629,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectCount("set", arguments, 0, 1)
         if arguments.len == 0:
             return setValue(@[])
-        setValue(uniqueValues(hooks.makeIterator(arguments[0]))))
+        setValue(uniqueValues(hooks.makeIterator(api, arguments[0]))))
 
     result.register("range", proc(api: RootRef, arguments: seq[Value],
                                   keywords: seq[tuple[name: string, value: Value]]): Value =
@@ -711,7 +712,7 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectNoKeywords("next", keywords)
         expectCount("next", arguments, 1, 2)
         try:
-            return hooks.nextValue(arguments[0])
+            return hooks.nextValue(api, arguments[0])
         except ValueError as error:
             # Only an exhausted iterator triggers the default; errors raised
             # by the iterator's own body must propagate.
@@ -721,14 +722,14 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                     return arguments[1]
                 fail("StopIteration", "")
             if parts.len == 2:
-                hooks.raiseOf(parts[0], parts[1])
+                hooks.raiseOf(api, parts[0], parts[1])
             raise)
 
     result.register("iter", proc(api: RootRef, arguments: seq[Value],
                                   keywords: seq[tuple[name: string, value: Value]]): Value =
         expectNoKeywords("iter", keywords)
         expectCount("iter", arguments, 1, 1)
-        hooks.iterValue(arguments[0]))
+        hooks.iterValue(api, arguments[0]))
 
     result.register("getattr", proc(api: RootRef, arguments: seq[Value],
                                     keywords: seq[tuple[name: string, value: Value]]): Value =
@@ -736,15 +737,15 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectCount("getattr", arguments, 2, 3)
         let name = asString(arguments[1], "getattr() name")
         try:
-            return hooks.attributeOf(arguments[0], name)
+            return hooks.attributeOf(api, arguments[0], name)
         except ValueError as error:
             let parts = error.msg.split('\0', maxsplit = 1)
             if parts.len == 2 and parts[0] == "AttributeError":
                 if arguments.len == 3:
                     return arguments[2]
-                hooks.raiseOf(parts[0], parts[1])
+                hooks.raiseOf(api, parts[0], parts[1])
             if parts.len == 2:
-                hooks.raiseOf(parts[0], parts[1])
+                hooks.raiseOf(api, parts[0], parts[1])
             raise
     )
 
@@ -753,14 +754,15 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
         expectNoKeywords("hasattr", keywords)
         expectCount("hasattr", arguments, 2, 2)
         try:
-            discard hooks.attributeOf(arguments[0], asString(arguments[1], "hasattr() name"))
+            discard hooks.attributeOf(api, arguments[0],
+                asString(arguments[1], "hasattr() name"))
             return boolValue(true)
         except ValueError as error:
             let parts = error.msg.split('\0', maxsplit = 1)
             if parts.len == 2 and parts[0] == "AttributeError":
                 return boolValue(false)
             elif parts.len == 2:
-                hooks.raiseOf(parts[0], parts[1])
+                hooks.raiseOf(api, parts[0], parts[1])
             else:
                 raise)
 
@@ -768,8 +770,8 @@ proc newBuiltinRegistry*(): BuiltinRegistry =
                                     keywords: seq[tuple[name: string, value: Value]]): Value =
         expectNoKeywords("setattr", keywords)
         expectCount("setattr", arguments, 3, 3)
-        hooks.setAttributeOf(arguments[0], asString(arguments[1], "setattr() name"),
-                           arguments[2])
+        hooks.setAttributeOf(api, arguments[0],
+            asString(arguments[1], "setattr() name"), arguments[2])
         return noneValue())
 
     for name, function in backendFunctions:

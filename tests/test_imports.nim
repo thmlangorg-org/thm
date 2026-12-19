@@ -3,6 +3,7 @@ import std/os
 import std/osproc
 import std/times
 import ../src/interpreter/interp
+import ../src/loader/loader as moduleLoader
 
 proc freshRoot(label: string): string =
     result = getTempDir() / ("thm_" & label & "_" & $int(epochTime() * 1_000_000))
@@ -75,6 +76,22 @@ left + right
         writeFile(main, "import missing_module\n")
         expect CatchableError:
             discard runFile(main, [dependency])
+
+    test "loader keeps standard, site-package, and user paths categorized":
+        let standardPaths = moduleLoader.defaultModuleSearchPaths()
+        check standardPaths.len >= 4
+        check standardPaths[0].kind == moduleLoader.mpkStdlib
+        check standardPaths[1].kind == moduleLoader.mpkStdlib
+        check standardPaths[2].kind == moduleLoader.mpkSitePkg
+        check standardPaths[3].kind == moduleLoader.mpkSitePkg
+
+        let userPath = freshRoot("categorized_user_path")
+        writeFile(userPath / "custom.thm", "answer = 42\n")
+        var loader = moduleLoader.newModuleLoader()
+        loader.addSearchPath(userPath)
+        check loader.paths[^1].kind == moduleLoader.mpkUser
+        check loader.paths[^1].path == absolutePath(userPath)
+        check loader.resolve("custom") == absolutePath(userPath / "custom.thm")
 
 
     test "namespace packages resolve child modules without an initializer":
@@ -151,6 +168,84 @@ second.value + count
                 expect CatchableError:
                     discard runFile(main)
                 check runFile(main, allowNative = true)[^1].intValue == 42
+
+    test "native modules in standard-library roots load by default":
+        when defined(linux):
+            let compiler = findExe("cc")
+            if compiler.len > 0:
+                let root = freshRoot("stdlib_native")
+                let standardLibrary = root / "stdlib"
+                createDir(standardLibrary)
+                let library = standardLibrary / "standard_native.so"
+                let cSource = standardLibrary / "standard_native.c"
+                writeFile(cSource, "const char *thm_init(void) { return " &
+                    "\"func answer() { return 42 }\\n\"; }\n")
+                let buildCommand = quoteShell(compiler) & " -shared -fPIC -o " &
+                    quoteShell(library) & " " & quoteShell(cSource)
+                check execShellCmd(buildCommand) == 0
+                let main = root / "main.thm"
+                var interpreter = newInterpreter(main)
+                interpreter.loader.paths.add(moduleLoader.ModuleSearchPath(
+                    kind: moduleLoader.mpkStdlib,
+                    path: absolutePath(standardLibrary)))
+                check interpreter.interpretSource(
+                    "import standard_native\nstandard_native.answer()\n",
+                    main)[^1].intValue == 42
+                shutdownRuntime()
+                interpreter.shutdown()
+
+    test "native modules in site-package roots load by default":
+        when defined(linux):
+            let compiler = findExe("cc")
+            if compiler.len > 0:
+                let root = freshRoot("site_pkg_native")
+                let sitePackages = root / "site-packages"
+                createDir(sitePackages)
+                let library = sitePackages / "site_native.so"
+                let cSource = sitePackages / "site_native.c"
+                writeFile(cSource, "const char *thm_init(void) { return " &
+                    "\"func answer() { return 42 }\\n\"; }\n")
+                let buildCommand = quoteShell(compiler) & " -shared -fPIC -o " &
+                    quoteShell(library) & " " & quoteShell(cSource)
+                check execShellCmd(buildCommand) == 0
+                let main = root / "main.thm"
+                var interpreter = newInterpreter(main)
+                interpreter.loader.paths.add(moduleLoader.ModuleSearchPath(
+                    kind: moduleLoader.mpkSitePkg,
+                    path: absolutePath(sitePackages)))
+                check interpreter.interpretSource(
+                    "import site_native\nsite_native.answer()\n",
+                    main)[^1].intValue == 42
+                shutdownRuntime()
+                interpreter.shutdown()
+
+    test "native modules remain process-owned until explicit runtime shutdown":
+        when defined(linux):
+            let compiler = findExe("cc")
+            if compiler.len > 0:
+                let root = freshRoot("native_process_lifetime")
+                let library = root / "persistent.so"
+                let cSource = root / "persistent.c"
+                writeFile(cSource, "const char *thm_init(void) { return " &
+                    "\"func answer() { return 42 }\\n\"; }\n")
+                let buildCommand = quoteShell(compiler) & " -shared -fPIC -o " &
+                    quoteShell(library) & " " & quoteShell(cSource)
+                check execShellCmd(buildCommand) == 0
+                let main = root / "main.thm"
+                writeFile(main, "import persistent\npersistent.answer()\n")
+
+                let first = newInterpreter(main, allowNative = true)
+                check first.interpretSource(readFile(main), main)[^1].intValue == 42
+                check moduleLoader.isNativeModuleLoaded(library)
+                let second = newInterpreter(main, allowNative = true)
+                check second.interpretSource(readFile(main), main)[^1].intValue == 42
+
+                first.shutdown()
+                check second.interpretSource("persistent.answer()\n", main)[^1].intValue == 42
+                check moduleLoader.isNativeModuleLoaded(library)
+                shutdownRuntime()
+                check not moduleLoader.isNativeModuleLoaded(library)
+                second.shutdown()
 
     test "built-in fs module is not available":
         expect CatchableError:

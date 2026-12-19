@@ -60,6 +60,7 @@ type
         loader*: ModuleLoader
         ## native (.so/.dll/.dylib) modules are only loaded with --allow-native
         allowNative*: bool
+        isShutdown*: bool
         ## cache: absolute module path -> module value
         modules*: Table[string, Value]
         scriptArgs*: seq[string]
@@ -99,8 +100,6 @@ type
         running: bool
         returnValue: Value
         handlers: seq[TryHandler]
-
-var activeInterpreter: Interpreter
 
 const MaxSequenceLength* = 100_000_000
 ## Maximum Thm call depth; layered on top of the Nim stack so that runaway
@@ -292,6 +291,7 @@ proc newInterpreter*(filePath = "", moduleSearchPaths: openArray[string] = [],
         environment: nil,
         loader: loader,
         allowNative: allowNative,
+        isShutdown: false,
         modules: initTable[string, Value](),
         scriptArgs: @[],
         builtinModules: initTable[string, Value](),
@@ -309,20 +309,31 @@ proc newInterpreter*(filePath = "", moduleSearchPaths: openArray[string] = [],
     result.environment = result.globals
     result.sourceStack.add(sourceOf(filePath))
     result.installBuiltins()
-    ## Native code creating exception values (`thm_exception`) resolves the
-    ## real built-in exception classes through this hook.
-    let globals = result.globals
+
+proc withExceptionLookup[T](self: Interpreter,
+                            action: proc(): T {.closure.}): T =
+    let previous = native_abi.exceptionLookup
+    let globals = self.globals
     native_abi.exceptionLookup = proc(name: string): Value =
         let found = globals.lookup(name)
         if found.found: found.value else: noneValue()
-    activeInterpreter = result
+    try:
+        result = action()
+    finally:
+        native_abi.exceptionLookup = previous
+
+proc shutdown*(self: Interpreter) =
+    ## Prevents further execution and generator callbacks on this interpreter.
+    if self != nil:
+        self.isShutdown = true
 
 proc installRuntimeHooks() =
     ## One-time wiring of the hooks built-in functions use to reach the
     ## runtime (implemented without capturing a specific interpreter).
     builtinModule.installHooks(builtinModule.BuiltinHooks(
-        typeNameOf: proc(value: Value): string = typeName(value),
-        makeIterator: proc(value: Value): seq[Value] =
+        typeNameOf: proc(_: RootRef, value: Value): string = typeName(value),
+        makeIterator: proc(owner: RootRef, value: Value): seq[Value] =
+            let self = cast[Interpreter](owner)
             case value.kind
             of vkList: result = value.listValue
             of vkTuple: result = value.tupleValue
@@ -341,13 +352,17 @@ proc installRuntimeHooks() =
                         result.add(originalKeyValue(key))
             of vkGenerator:
                 while true:
-                    let produced = activeInterpreter.nextGenerator(value, noneValue())
+                    let generatorOwner = value.generatorValue.owner
+                    let interpreter =
+                        if generatorOwner == nil: self
+                        else: cast[Interpreter](generatorOwner)
+                    let produced = interpreter.nextGenerator(value, noneValue())
                     if not produced.hasValue:
                         break
                     result.add(produced.value)
             else:
                 fail("TypeError", "'" & typeName(value) & "' object is not iterable"),
-        caseOf: proc(value: Value, candidate: Value): bool =
+        caseOf: proc(_: RootRef, value: Value, candidate: Value): bool =
             if candidate.kind == vkNative:
                 let name = candidate.nativeValue.name
                 case name
@@ -382,7 +397,7 @@ proc installRuntimeHooks() =
             if candidate.kind == vkString:
                 return typeName(value) == candidate.stringValue
             false,
-        attributeOf: proc(value: Value, name: string): Value =
+        attributeOf: proc(_: RootRef, value: Value, name: string): Value =
             case value.kind
             of vkModule:
                 if name in value.moduleValue.namespace:
@@ -401,24 +416,28 @@ proc installRuntimeHooks() =
                 discard
             fail("AttributeError", "'" & typeName(value) & "' object has no attribute '" &
                  name & "'"),
-        nextValue: proc(value: Value): Value =
+        nextValue: proc(owner: RootRef, value: Value): Value =
             ## used by the `next()` built-in
             if value.kind == vkGenerator:
-                if activeInterpreter.isNil:
-                    fail("RuntimeError", "no active interpreter")
-                let produced = activeInterpreter.nextGenerator(value, noneValue())
+                let caller = cast[Interpreter](owner)
+                let generatorOwner = value.generatorValue.owner
+                let interpreter =
+                    if generatorOwner == nil: caller
+                    else: cast[Interpreter](generatorOwner)
+                let produced = interpreter.nextGenerator(value, noneValue())
                 if not produced.hasValue:
                     fail("StopIteration", "")
                 return produced.value
             fail("TypeError", "'" & typeName(value) & "' object is not an iterator"),
-        iterValue: proc(value: Value): Value =
+        iterValue: proc(_: RootRef, value: Value): Value =
             ## used by the `iter()` built-in
             if value.kind == vkGenerator:
                 return value
             fail("TypeError", "'" & typeName(value) & "' object is not iterable"),
-        raiseOf: proc(exceptionName, message: string) =
+        raiseOf: proc(_: RootRef, exceptionName, message: string) =
             fail(exceptionName, message),
-        setAttributeOf: proc(value: Value, name: string, newValue: Value) =
+        setAttributeOf: proc(_: RootRef, value: Value, name: string,
+                             newValue: Value) =
             case value.kind
             of vkInstance:
                 value.instanceValue.fields[name] = newValue
@@ -1522,28 +1541,33 @@ proc staticMethod(function: Value): Value =
 
 # ---- call dispatch ----------------------------------------------------------
 
-proc invokeNativeMethod(native: NativeObj, receiver: Value,
+proc invokeNativeMethod(self: Interpreter, native: NativeObj, receiver: Value,
                         arguments: seq[Value],
-                        keywords: seq[tuple[name: string, value: Value]]): Value = 
+                        keywords: seq[tuple[name: string, value: Value]]): Value =
     ## Runs a native class method/classmethod with its receiver available to
     ## the C callback through `thm_args_receiver`. Static methods and plain
     ## native functions never see a receiver.
     if receiver.kind != vkNone and native.isMethod and not native.isStatic:
         native_abi.setNativeReceiver(receiver, true)
         try:
-            return native.fn(nil, arguments, keywords)
+            return self.withExceptionLookup(proc(): Value =
+                native.fn(RootRef(self), arguments, keywords))
         finally:
             native_abi.setNativeReceiver(noneValue(), false)
-    native.fn(nil, arguments, keywords)
+    self.withExceptionLookup(proc(): Value =
+        native.fn(RootRef(self), arguments, keywords))
 
 proc callValue*(self: Interpreter, callee: Value, arguments: seq[Value],
                 location: SourceLocation): Value =
+    if self.isShutdown:
+        self.normalizeError("RuntimeError", "interpreter has been shut down", location)
     case callee.kind
     of vkFunction:
         self.executeFunction(callee.functionValue, arguments, @[], location)
     of vkNative:
         let native = callee.nativeValue
-        native.fn(RootRef(self), arguments, @[])
+        self.withExceptionLookup(proc(): Value =
+            native.fn(RootRef(self), arguments, @[]))
     of vkBoundMethod:
         let bound = callee.boundValue
         if bound.function.kind == vkClass:
@@ -1551,8 +1575,8 @@ proc callValue*(self: Interpreter, callee: Value, arguments: seq[Value],
         elif bound.function.kind == vkFunction:
             self.executeFunction(bound.function.functionValue, arguments, @[], location)
         elif bound.function.kind == vkNative:
-            invokeNativeMethod(bound.function.nativeValue, bound.receiver,
-                               arguments, @[])
+            self.invokeNativeMethod(bound.function.nativeValue, bound.receiver,
+                                    arguments, @[])
         else:
             self.callValue(bound.function, arguments, location)
     of vkClass:
@@ -1577,8 +1601,8 @@ proc instantiate(self: Interpreter, klass: Value, arguments: seq[Value],
                                          keywords, location, instance)
         elif constructor.kind == vkNative:
             try:
-                discard invokeNativeMethod(constructor.nativeValue, instance,
-                                           arguments, keywords)
+                discard self.invokeNativeMethod(constructor.nativeValue, instance,
+                                                arguments, keywords)
             except ValueError as error:
                 self.rethrow(error, location)
         return instance
@@ -1590,8 +1614,8 @@ proc instantiate(self: Interpreter, klass: Value, arguments: seq[Value],
                                      keywords, location, instance)
     elif constructor.kind == vkNative:
         try:
-            discard invokeNativeMethod(constructor.nativeValue, instance,
-                                       arguments, keywords)
+            discard self.invokeNativeMethod(constructor.nativeValue, instance,
+                                            arguments, keywords)
         except ValueError as error:
             self.rethrow(error, location)
     elif arguments.len > 0 or keywords.len > 0:
@@ -1640,8 +1664,8 @@ proc invoke(self: Interpreter, callee: Value, arguments: seq[Value],
                                         location)
         if bound.function.kind == vkNative:
             try:
-                return invokeNativeMethod(bound.function.nativeValue, bound.receiver,
-                                          arguments, keywords)
+                return self.invokeNativeMethod(bound.function.nativeValue,
+                                               bound.receiver, arguments, keywords)
             except ValueError as error:
                 self.rethrow(error, location)
         return self.callValue(bound.function, arguments, location)
@@ -2926,7 +2950,8 @@ proc newGenerator*(self: Interpreter, function: FunctionObj,
                    environment: Environment): Value =
     let state = GenState(function: function, body: functionBody(function),
                          environment: environment, returnValue: noneValue())
-    generatorValue(GeneratorObj(state: cast[RootRef](state), name: function.name))
+    generatorValue(GeneratorObj(state: cast[RootRef](state), name: function.name,
+                                owner: RootRef(self)))
 
 # ---- statements in CPS -------------------------------------------------------
 
@@ -3318,6 +3343,15 @@ proc nextGenerator*(self: Interpreter, generator: Value,
         self.normalizeError("TypeError", "'" & typeName(generator) &
                             "' object is not a generator", self.currentLocation(nil))
     let gen = generator.generatorValue
+    if gen.owner != nil and gen.owner != RootRef(self):
+        let owner = cast[Interpreter](gen.owner)
+        if owner.isShutdown:
+            self.normalizeError("RuntimeError",
+                "generator's interpreter has been shut down", self.currentLocation(nil))
+        return owner.nextGenerator(generator, sent)
+    if self.isShutdown:
+        self.normalizeError("RuntimeError", "interpreter has been shut down",
+                            self.currentLocation(nil))
     let state = cast[GenState](gen.state)
     if gen.exhausted or state.finished:
         return (false, noneValue())
@@ -3558,7 +3592,8 @@ proc evaluateComprehension(self: Interpreter, expr: ComprehensionExpr): Value =
             let state = GenState(function: generatorFunction, body: body,
                                  environment: comprehensionEnvironment,
                                  returnValue: noneValue())
-            let gen = GeneratorObj(state: cast[RootRef](state), name: "<genexpr>")
+            let gen = GeneratorObj(state: cast[RootRef](state), name: "<genexpr>",
+                                   owner: RootRef(self))
             return generatorValue(gen)
     finally:
         self.environment = saved
@@ -3578,6 +3613,9 @@ proc evaluate*(self: Interpreter, expr: Expr): Value =
     expr.accept(self)
 
 proc executeSource*(self: Interpreter, statements: seq[Expr], source: string): seq[Value] =
+    if self.isShutdown:
+        self.normalizeError("RuntimeError", "interpreter has been shut down",
+                            self.currentLocation(nil))
     self.sourceStack.add(source)
     try:
         try:
@@ -3751,7 +3789,7 @@ proc loadModule(self: Interpreter, path: string, moduleName: string,
     var builder: ThmModuleBuilder = nil
     var source: string
     if native:
-        if not self.allowNative:
+        if not self.allowNative and not self.loader.allowsNativePath(path):
             self.normalizeError("ImportError", "native module '" & moduleName &
                 "' requires --allow-native", location)
         let globals = self.globals
@@ -3759,7 +3797,8 @@ proc loadModule(self: Interpreter, path: string, moduleName: string,
             let found = globals.lookup(name)
             if found.found: found.value else: noneValue()
         try:
-            builder = loadNativeModule(path, moduleName, lookup)
+            builder = self.withExceptionLookup(proc(): ThmModuleBuilder =
+                loadNativeModule(path, moduleName, lookup))
         except CatchableError as error:
             self.normalizeError("ImportError", "cannot load module '" & moduleName &
                                 "': " & error.msg, location)

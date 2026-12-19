@@ -47,7 +47,12 @@ The runtime pipeline is lexer → parser and AST → semantic validation →
 interpreter. The interpreter uses nested environments for scopes and a shared
 value model for built-ins, classes, exceptions, collections, generators, and
 modules. The loader resolves source modules and packages, caches initialized
-modules, and can load native libraries when `--allow-native` is set.
+modules. Native modules in configured standard-library and site-package roots
+load by default; native modules from scripts or user paths require
+`--allow-native` in the CLI (or `allowNative = true` through the interpreter
+API). Native extensions execute code in the interpreter process and should
+only be loaded from trusted sources. The public `runFile` and `runSource` APIs
+leave native modules loaded until the process owner calls `shutdownRuntime()`.
 
 The implementation is organized under `src/parser/`, `src/semantic/`,
 `src/interpreter/`, `src/environment/`, `src/runtime/`, `src/loader/`, and
@@ -69,10 +74,12 @@ client lifecycle tests, and release metadata validation. `nimble release -y`
 builds optimized `build/thm` and `build/thmlsp` executables. Run the examples
 with `./build/thm examples/hello.thm` after a release build.
 
-Modules are searched in the importing file's directory, then in the shared
-library directories `~/.thm/lib` and `lib/` next to the `thm` executable.
-Additional directories given with `-I` are added after those defaults; repeat
-`-I` to add more than one:
+The module loader keeps search paths categorized as standard library,
+site-package, or user paths. Modules are searched in the importing file's
+directory first, then in the standard-library directories `stdlib/` and `lib/`
+next to the `thm` executable, site packages in `~/.thm/site-packages` and the
+legacy `~/.thm/lib` directory, and finally user paths. Additional directories
+given with `-I` are user paths; repeat `-I` to add more than one:
 
 ```sh
 thm -I /path/to/extra/modules -I ./vendor program.thm

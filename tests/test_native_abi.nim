@@ -891,6 +891,7 @@ THM_MODULE_INIT() {
                 let main = root / "main.thm"
                 writeFile(main, "import finalizer_mod\nfinalizer_mod.touch()\n")
                 check runFile(main, allowNative = true)[^1].boolValue
+                shutdownRuntime()
                 check fileExists(marker)
                 check readFile(marker) == "done"
 
@@ -929,6 +930,7 @@ THM_MODULE_INIT() {
                     "import finalizer_error_mod\nfinalizer_error_mod.touch()\nraise ValueError(\"fail\")\n")
                 expect ThmError:
                     discard runFile(main, allowNative = true)
+                shutdownRuntime()
                 check fileExists(marker)
                 check readFile(marker) == "done"
 
@@ -1256,6 +1258,61 @@ THM_MODULE_INIT() {
                 unloadNativeModule(library)
                 check readFile(marker) == "recursive-rejected"
                 check not isNativeModuleLoaded(library)
+
+    test "native modules stay usable across interpreter shutdowns until process shutdown":
+        when defined(linux):
+            let root = freshRoot("process_lifetime")
+            let marker = root / "finalized.txt"
+            let source = """
+#include "thm.h"
+#include <stdio.h>
+static thm_value *answer(thm_module *m, thm_args *args) {
+    (void)args;
+    return thm_int(m, 42);
+}
+static void finalize(thm_module *m) {
+    (void)m;
+    FILE *file = fopen("__MARKER__", "a");
+    if (file != NULL) {
+        fputs("x", file);
+        fclose(file);
+    }
+}
+THM_MODULE_INIT() {
+    thm_set_finalizer(m, finalize);
+    thm_function(m, "answer", answer, 0, 0);
+    return 0;
+}
+"""
+            let library = compileModule(root, "process_lifetime_mod",
+                source.replace("__MARKER__", marker.replace("\\", "\\\\")))
+            if library.len == 0:
+                skip()
+            else:
+                let main = root / "main.thm"
+                let first = newInterpreter(main, allowNative = true)
+                check first.interpretSource(
+                    "import process_lifetime_mod\nprocess_lifetime_mod.answer()\n",
+                    main)[^1].intValue == 42
+
+                let second = newInterpreter(main, allowNative = true)
+                check second.interpretSource(
+                    "import process_lifetime_mod\nprocess_lifetime_mod.answer()\n",
+                    main)[^1].intValue == 42
+                first.shutdown()
+                check second.interpretSource(
+                    "process_lifetime_mod.answer()\n", main)[^1].intValue == 42
+                check isNativeModuleLoaded(library)
+
+                shutdownRuntime()
+                check readFile(marker) == "x"
+                shutdownRuntime()
+                check readFile(marker) == "x"
+                check not isNativeModuleLoaded(library)
+                expect CatchableError:
+                    discard second.interpretSource(
+                        "process_lifetime_mod.answer()\n", main)
+                second.shutdown()
 
     test "unloaded module: handle is rejected and callbacks never run again":
         when defined(linux):

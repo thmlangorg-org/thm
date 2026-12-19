@@ -6,9 +6,9 @@
 #     identically. A newline token is emitted for every '\n'.
 #   * Lines and columns are 1-based. Columns count UTF-8 bytes after '\r' is
 #     removed; each byte of a multi-byte identifier advances the column.
-#   * Identifiers are ASCII letters/digits/underscore, or a run of non-ASCII
-#     (Bangla) characters plus digits/underscore. A single identifier may not
-#     mix ASCII letters and non-ASCII characters.
+#   * Identifiers are ASCII letters/digits/underscore, or Bengali letters,
+#     Bengali combining marks, Bengali/ASCII digits, and underscore. A single
+#     identifier may not mix ASCII letters and Bengali characters.
 #   * Strings with single or double quotes, and triple-quoted multiline
 #     strings, support ${expression} interpolation. A backtick string is raw:
 #     no escapes and no interpolation.
@@ -17,6 +17,7 @@
 
 import std/strutils
 import std/tables
+import std/unicode
 
 from ../errors/error import NoStackError, newSyntaxError, sourceLineAt
 from token import Token, TokenKind
@@ -262,6 +263,28 @@ proc skipComment(self: var Lexer) =
 
 proc isIdentChar(c: char): bool =
     c.isAlphaAscii or c.isDigit or c == '_'
+
+proc isBanglaLetter(codePoint: int): bool =
+    codePoint in 0x0985 .. 0x098C or
+    codePoint in 0x098F .. 0x0990 or
+    codePoint in 0x0993 .. 0x09A8 or
+    codePoint in 0x09AA .. 0x09B0 or
+    codePoint == 0x09B2 or
+    codePoint in 0x09B6 .. 0x09B9 or
+    codePoint == 0x09CE or
+    codePoint in 0x09DC .. 0x09DF
+
+proc isBanglaDigitCodePoint(codePoint: int): bool =
+    codePoint in 0x09E6 .. 0x09EF
+
+proc isBanglaCombiningMark(codePoint: int): bool =
+    codePoint in 0x0981 .. 0x0983 or
+    codePoint == 0x09BC or
+    codePoint in 0x09BE .. 0x09C4 or
+    codePoint in 0x09C7 .. 0x09C8 or
+    codePoint in 0x09CB .. 0x09CD or
+    codePoint == 0x09D7 or
+    codePoint in 0x09E2 .. 0x09E3
 
 proc isBanglaDigitAt(self: Lexer, index: int): bool =
     index >= 0 and index + 2 < self.source.len and
@@ -607,22 +630,38 @@ proc readIdentifier(self: var Lexer) =
     else:
         self.push(TokenKind.Identifier, value, startLine, startCol)
 
-proc isBanglaChar(c: char): bool =
-    ord(c) >= 128
-
 proc readBanglaIdentifier(self: var Lexer) =
     let start = self.pos
     let startLine = self.line
     let startCol = self.column
     while self.isNotEnd:
         let c = self.peek()
-        if isBanglaChar(c) or c.isDigit or c == '_':
-            self.advance()
-        elif c.isAlphaAscii:
+        if c.isAlphaAscii:
             self.raiseError("Cannot mix Bangla and English characters in one identifier",
                             startLine, startCol)
+        elif c.isDigit or c == '_':
+            self.advance()
         else:
-            break
+            let rune = runeAt(self.source, self.pos)
+            let codePoint = int(rune)
+            if isBanglaLetter(codePoint) or isBanglaDigitCodePoint(codePoint):
+                var runeSize = runeLenAt(self.source, self.pos)
+                while runeSize > 0:
+                    self.advance()
+                    dec runeSize
+            elif isBanglaCombiningMark(codePoint) and self.pos > start:
+                var runeSize = runeLenAt(self.source, self.pos)
+                while runeSize > 0:
+                    self.advance()
+                    dec runeSize
+            elif codePoint <= 127:
+                break
+            else:
+                if isBanglaCombiningMark(codePoint):
+                    self.raiseError("A Bangla identifier cannot start with a combining mark",
+                                    startLine, startCol)
+                self.raiseError("Unsupported Unicode character in Bangla identifier",
+                                startLine, startCol)
     let value = self.getByIndex(start)
     if value in banglaKeywords:
         self.push(banglaKeywords[value], value, startLine, startCol)
@@ -665,6 +704,10 @@ proc readOperator(self: var Lexer) =
 
 proc tokenize*(self: var Lexer): seq[Token] =
     ## Tokenizes the whole source and always emits exactly one trailing Eof.
+    let invalidUtf8 = validateUtf8(self.source)
+    if invalidUtf8 >= 0:
+        raise newSyntaxError(self.file, "Invalid UTF-8 at byte " & $invalidUtf8,
+                             1, 1, self.sourceLine(1))
     self.tokens = @[]
     self.line = 1
     self.column = 1

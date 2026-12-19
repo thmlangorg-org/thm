@@ -24,7 +24,7 @@ proc usage() =
     echo "Options:"
     echo "  -h, --help       Show this help"
     echo "  -I <path>        Add a module search path (repeatable)"
-    echo "  --allow-native   Allow importing native (.so/.dll/.dylib) modules"
+    echo "  --allow-native   Allow native code execution from imported modules"
     echo "  --version        Show version"
 
 when isMainModule:
@@ -32,7 +32,7 @@ when isMainModule:
     var modulePaths: seq[string] = @[]
     var scriptArgs: seq[string] = @[]
 
-    var allowNative = true
+    var allowNative = false
 
     var index = 1
     var optionsDone = false

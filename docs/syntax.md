@@ -36,6 +36,21 @@ person["নাম"]
 person.name = "Grace"
 ```
 
+## Identifier characters
+
+Identifiers use either the ASCII identifier rules or the Bengali identifier
+rules; a single identifier cannot mix ASCII letters with Bengali letters.
+
+- English identifiers start with an ASCII letter or `_` and may continue with
+  ASCII letters, digits, or `_`.
+- Bengali identifiers may use Bengali letters, Bengali combining marks after
+  a letter, Bengali digits, ASCII digits, and `_`. A Bengali combining mark
+  cannot start an identifier.
+- Bengali identifiers do not accept ZWJ/U+200D, ZWNJ/U+200C, Arabic or
+  Chinese characters, emoji, punctuation, or non-Bengali combining marks.
+- Bengali identifiers cannot mix ASCII letters with Bengali characters.
+  ASCII digits and `_` remain allowed in a Bengali identifier.
+
 Dictionary entries may be accessed with brackets or with dot notation.
 `d.name` first checks real dictionary methods (`get`, `keys`, ...) and then
 falls back to the dictionary key `"name"`; a missing key raises `AttributeError`.

@@ -2183,7 +2183,7 @@ proc setSearchPaths*(analysis: Analysis, paths: seq[string]) =
     for path in paths:
         if path.len > 0: analysis.loader.addSearchPath(path)
 
-proc searchPaths*(analysis: Analysis): seq[string] = analysis.loader.searchPaths
+proc searchPaths*(analysis: Analysis): seq[string] = analysis.loader.searchPaths()
 
 proc openDocument*(analysis: Analysis, uri, source: string): ModuleInfo =
     ## Registers or refreshes an in-memory document and re-analyzes it together
@@ -2409,7 +2409,7 @@ proc completionForModule(analysis: Analysis, module: ModuleInfo, scope: Scope,
         var roots: seq[string] = @[]
         if module.path.len > 0: roots.add(parentDir(module.path))
         elif module.uri.startsWith("file://"): roots.add(parentDir(module.uri[7 .. ^1]))
-        for entry in analysis.loader.searchPaths: roots.add(entry)
+        for entry in analysis.loader.searchPaths(): roots.add(entry)
         roots.add(getCurrentDir())
         if parentName.len > 0:
             # list submodules of the resolved package instead of top-level modules
@@ -2441,7 +2441,7 @@ proc completionForModule(analysis: Analysis, module: ModuleInfo, scope: Scope,
                         let fullName = if parentName.len > 0: parentName & "." & filename else: filename
                         result.add(CompletionItem(label: filename, kind: 9, detail: fullName))
         # built-in/default modules: default search path libraries
-        for searchPath in analysis.loader.searchPaths:
+        for searchPath in analysis.loader.searchPaths():
             if not dirExists(searchPath): continue
             for kind, path in walkDir(searchPath):
                 let filename = extractFilename(path)
@@ -2637,7 +2637,7 @@ proc completionQuery*(analysis: Analysis, uri: string, source: string,
                       searchPaths: seq[string] = @[]): seq[CompletionItem] =
     ## Main completion entry point (0-based line/character).
     for path in searchPaths:
-        if path.len > 0 and path notin analysis.loader.searchPaths:
+        if path.len > 0 and path notin analysis.loader.searchPaths():
             analysis.loader.addSearchPath(path)
     var module = analysis.modules.getOrDefault(uri)
     if module == nil or module.source != source:
