@@ -19,7 +19,8 @@ tests/test_semantic
 tests/test_classes
 tests/test_imports
 *.exe
-vscode-thm/
+vscode-thm/node_modules/
+vscode-thm/*.vsix
 
 nout/
 

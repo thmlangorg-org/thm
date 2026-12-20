@@ -265,22 +265,43 @@ proc loadTlsApi(): bool =
     if tlsLoaded:
         return tlsLoadError.len == 0
     tlsLoaded = true
-    const sslNames = ["libssl.so.3", "libssl.so", "libssl.so.1.1", "libssl.3.dylib",
-                      "libssl.dylib", "ssl.dll"]
-    const cryptoNames = ["libcrypto.so.3", "libcrypto.so", "libcrypto.so.1.1",
-                         "libcrypto.3.dylib", "libcrypto.dylib", "crypto.dll"]
-    proc openAny(names: openArray[string]): LibHandle =
-        for name in names:
-            result = loadLib(name)
-            if result != nil:
-                return result
-    tlsApi.libSsl = openAny(sslNames)
+    when defined(windows):
+        const libraryPairs = [
+            ("libssl-3-x64.dll", "libcrypto-3-x64.dll"),
+            ("libssl-3.dll", "libcrypto-3.dll"),
+            ("ssl.dll", "crypto.dll")
+        ]
+    elif defined(macosx):
+        const libraryPairs = [
+            ("libssl.3.dylib", "libcrypto.3.dylib"),
+            ("libssl.dylib", "libcrypto.dylib")
+        ]
+    else:
+        const libraryPairs = [
+            ("libssl.so.3", "libcrypto.so.3"),
+            ("libssl.so", "libcrypto.so"),
+            ("libssl.so.1.1", "libcrypto.so.1.1")
+        ]
+
+    var sslName = ""
+    var cryptoName = ""
+    var attempted = ""
+    for pair in libraryPairs:
+        if attempted.len > 0:
+            attempted.add(", ")
+        attempted.add(pair[0] & "+" & pair[1])
+        tlsApi.libSsl = loadLib(pair[0])
+        if tlsApi.libSsl == nil:
+            continue
+        tlsApi.libCrypto = loadLib(pair[1])
+        if tlsApi.libCrypto != nil:
+            sslName = pair[0]
+            cryptoName = pair[1]
+            break
+        tlsApi.libSsl = nil
     if tlsApi.libSsl == nil:
-        tlsLoadError = "could not load libssl (OpenSSL)"
-        return false
-    tlsApi.libCrypto = openAny(cryptoNames)
-    if tlsApi.libCrypto == nil:
-        tlsLoadError = "could not load libcrypto (OpenSSL)"
+        tlsLoadError = "could not load libssl (OpenSSL); attempted: " &
+            attempted
         return false
 
     template bindSsl(field: untyped, symbol: string) =

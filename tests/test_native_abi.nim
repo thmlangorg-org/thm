@@ -515,7 +515,12 @@ __attribute__((visibility("default"))) int thm_module_init(thm_module *m) {
             else:
                 let main = root / "main.thm"
                 writeFile(main, "import legacy_abi\nlegacy_abi.version()\n")
+                setLegacyAbiEnabled(false)
+                expect CatchableError:
+                    discard runFile(main, allowNative = true)
+                setLegacyAbiEnabled(true)
                 check runFile(main, allowNative = true)[^1].intValue == THM_ABI_VERSION
+                setLegacyAbiEnabled(false)
 
     test "missing entry point reports a clear error":
         when defined(linux):

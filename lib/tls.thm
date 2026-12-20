@@ -94,6 +94,9 @@ class SSLContext(_tls.SSLContext) do{
     }
 
     func load_verify_locations(self, cafile: str = "", capath: str = "", cadata: str | bytes | none = none) : none do{
+        if cadata == none do{
+            return super().load_verify_locations(cafile, capath)
+        }
         return super().load_verify_locations(cafile, capath, cadata)
     }
 

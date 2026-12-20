@@ -75,9 +75,11 @@ functions or mutate runtime state.
 
 A module that exports neither `thm_abi_version` nor `thm_abi_minor` predates
 versioning and is treated as **legacy ABI 1** (major 1, minor 0). It is
-accepted when the runtime supports the legacy ABI (`THM_LEGACY_ABI_SUPPORTED`
-is `1`). A module that exports `thm_abi_minor` without `thm_abi_version` is
-malformed and rejected.
+rejected by default. Explicitly opt in with `--allow-legacy-abi`,
+`THM_ALLOW_LEGACY_ABI=1`, or `setLegacyAbiEnabled(true)` in host tooling.
+This compatibility switch is not a sandbox and native modules execute with
+the process's privileges. A module that exports `thm_abi_minor` without
+`thm_abi_version` is malformed and rejected.
 
 ### Versioning rules for future changes
 

@@ -41,6 +41,15 @@ type
         message*: string
 
 var nativeHandles = initTable[string, LibHandle]()
+var legacyAbiEnabled = false
+
+proc setLegacyAbiEnabled*(enabled: bool) =
+    ## Legacy ABI 1 modules are opt-in. This is a compatibility switch, not a
+    ## security boundary: native modules execute with the process privileges.
+    legacyAbiEnabled = enabled
+
+proc legacyAbiAllowed(): bool =
+    legacyAbiEnabled or getEnv("THM_ALLOW_LEGACY_ABI") == "1"
 ## Native modules are cached by canonical absolute path (see
 ## `canonicalPath`), so importing the same library through an alias, a
 ## relative path or a symlink initializes it once.
@@ -77,7 +86,12 @@ proc readNativeAbiVersion(handle: LibHandle, path: string): AbiStatus =
     let majorSym = symAddr(handle, "thm_abi_version")
     let minorSym = symAddr(handle, "thm_abi_minor")
     if majorSym == nil and minorSym == nil:
-        ## Legacy policy: modules built before versioning are treated as ABI 1.
+        ## Legacy modules are accepted only under an explicit compatibility mode.
+        if not legacyAbiAllowed():
+            result = AbiStatus(ok: false, legacy: true, reportedMajor: 1,
+                reportedMinor: 0,
+                message: "unversioned native module is legacy ABI 1 and was rejected by default; rebuild it with THM_MODULE_INIT() and ABI 2.1 symbols, or explicitly enable compatibility with --allow-legacy-abi or THM_ALLOW_LEGACY_ABI=1: " & path)
+            return
         return
     if majorSym == nil:
         result.ok = false
@@ -203,6 +217,11 @@ proc loadNativeModule*(path, moduleName: string,
         closeNativeHandle(key)
         raise newException(IOError, "native module has no thm_module_init or thm_init entry point: " &
                             absolutePath(path))
+    if not legacyAbiAllowed():
+        unloadModule(builder)
+        closeNativeHandle(key)
+        raise newException(IOError, "legacy thm_init source module '" & moduleName &
+            "' was rejected by default; rebuild it with THM_MODULE_INIT() and ABI 2.1 symbols, or explicitly enable compatibility with --allow-legacy-abi or THM_ALLOW_LEGACY_ABI=1")
     let source = legacyEntry()
     if source == nil:
         unloadModule(builder)

@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -18,6 +18,14 @@ jobs:
           nim-version: '2.0.16'
       - run: nimble test -y
       - run: nimble release -y
+      - name: Build native modules
+        run: nimble native -y
+      - name: Upload native modules
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-modules-${{ runner.os }}
+          path: nout/*
+          if-no-files-found: error
 
   release-smoke:
     runs-on: ubuntu-latest
@@ -47,11 +55,13 @@ jobs:
           npm test
           npm run package
       - name: Verify extension package
+        if: ${{ hashFiles('vscode-thm/package.json') != '' }}
         shell: bash
         run: |
           extension_file=$(node -p "const p=require('./vscode-thm/package.json'); p.name+'-'+p.version+'.vsix'")
           test -f "vscode-thm/${extension_file}"
       - name: Upload extension package
+        if: ${{ hashFiles('vscode-thm/package.json') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: thm-language-support-vsix

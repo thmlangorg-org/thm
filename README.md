@@ -97,3 +97,22 @@ and later entries are the script arguments.
 Additional syntax and status notes are in [docs/syntax.md](docs/syntax.md),
 the canonical [feature status table](docs/features.md), [about.txt](about.txt),
 and [the changelog](CHANGELOG.md).
+
+## Native module and TLS support
+
+THM supports Linux, Windows and macOS native builds. Release CI verifies the
+platform's unit and release builds; native artifacts use `.so`, `.dll`, or
+`.dylib` according to the target OS. Native modules execute with the
+interpreter process's native privileges and must be treated as trusted code.
+
+An unversioned ABI 1 module is rejected by default. Rebuild it against
+`src/ABI/thm.h` and ABI 2.1, or explicitly opt in with `--allow-legacy-abi`
+or `THM_ALLOW_LEGACY_ABI=1`. ABI version checks reject incompatible modules
+but are not a sandbox.
+
+The TLS module uses system OpenSSL 1.1/3 libraries. On Windows it looks for
+documented OpenSSL 3 x64 library pairs such as `libssl-3-x64.dll` and
+`libcrypto-3-x64.dll`, plus legacy distribution names. Install OpenSSL outside
+the current working directory and provide its `bin` directory on `PATH`.
+Certificate verification uses the host trust store and validates hostnames;
+missing libraries or symbols return explicit THM TLS errors.

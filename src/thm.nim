@@ -15,6 +15,7 @@ import std/strutils
 
 import interpreter/interp
 import errors/error as errorModule
+import loader/loader
 
 
 const VERSION = "0.1.0"
@@ -25,6 +26,7 @@ proc usage() =
     echo "  -h, --help       Show this help"
     echo "  -I <path>        Add a module search path (repeatable)"
     echo "  --allow-native   Allow native code execution from imported modules"
+    echo "  --allow-legacy-abi  Allow explicitly opted-in legacy ABI 1 modules"
     echo "  --version        Show version"
 
 when isMainModule:
@@ -49,6 +51,8 @@ when isMainModule:
             modulePaths.add(paramStr(index))
         elif not optionsDone and path.len == 0 and argument == "--allow-native":
             allowNative = true
+        elif not optionsDone and path.len == 0 and argument == "--allow-legacy-abi":
+            setLegacyAbiEnabled(true)
         elif not optionsDone and path.len == 0 and argument == "--version":
             echo "Thm version " & VERSION
             quit(0)

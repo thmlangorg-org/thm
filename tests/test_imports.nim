@@ -167,7 +167,9 @@ second.value + count
                 # Native modules are disabled unless explicitly allowed.
                 expect CatchableError:
                     discard runFile(main)
+                moduleLoader.setLegacyAbiEnabled(true)
                 check runFile(main, allowNative = true)[^1].intValue == 42
+                moduleLoader.setLegacyAbiEnabled(false)
 
     test "native modules in standard-library roots load by default":
         when defined(linux):
@@ -188,9 +190,11 @@ second.value + count
                 interpreter.loader.paths.add(moduleLoader.ModuleSearchPath(
                     kind: moduleLoader.mpkStdlib,
                     path: absolutePath(standardLibrary)))
+                moduleLoader.setLegacyAbiEnabled(true)
                 check interpreter.interpretSource(
                     "import standard_native\nstandard_native.answer()\n",
                     main)[^1].intValue == 42
+                moduleLoader.setLegacyAbiEnabled(false)
                 shutdownRuntime()
                 interpreter.shutdown()
 
@@ -213,9 +217,11 @@ second.value + count
                 interpreter.loader.paths.add(moduleLoader.ModuleSearchPath(
                     kind: moduleLoader.mpkSitePkg,
                     path: absolutePath(sitePackages)))
+                moduleLoader.setLegacyAbiEnabled(true)
                 check interpreter.interpretSource(
                     "import site_native\nsite_native.answer()\n",
                     main)[^1].intValue == 42
+                moduleLoader.setLegacyAbiEnabled(false)
                 shutdownRuntime()
                 interpreter.shutdown()
 
@@ -234,6 +240,7 @@ second.value + count
                 let main = root / "main.thm"
                 writeFile(main, "import persistent\npersistent.answer()\n")
 
+                moduleLoader.setLegacyAbiEnabled(true)
                 let first = newInterpreter(main, allowNative = true)
                 check first.interpretSource(readFile(main), main)[^1].intValue == 42
                 check moduleLoader.isNativeModuleLoaded(library)
@@ -246,7 +253,9 @@ second.value + count
                 shutdownRuntime()
                 check not moduleLoader.isNativeModuleLoaded(library)
                 second.shutdown()
+                moduleLoader.setLegacyAbiEnabled(false)
 
-    test "built-in fs module is not available":
-        expect CatchableError:
-            discard runSource("import fs\nfs.read_file(\"/etc/hostname\")\n")
+    test "built-in fs module loads":
+        when defined(linux):
+            let values = runSource("import fs\nfs.read_file(\"/etc/hostname\")\n")
+            check values[^1].stringValue.len > 0

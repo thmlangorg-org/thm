@@ -51,10 +51,23 @@ task release, "Build release THM executables":
 task native, "Build bundled native modules into nout":
   if not dirExists("nout"):
     exec "mkdir nout"
-  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmFs --passC:-Isrc/ABI --nimcache:nimcache/native_fs --out:nout/_fs.so src/native/fs.nim"
-  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmOs --passC:-Isrc/ABI --nimcache:nimcache/native_os --out:nout/_os.so src/native/os_api.nim"
-  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmSocket --passC:-Isrc/ABI --nimcache:nimcache/native_socket --out:nout/_socket.so src/native/socket.nim"
-  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmTls --passC:-Isrc/ABI --nimcache:nimcache/native_tls --out:nout/_tls.so src/native/tls.nim"
+  let suffix =
+    when defined(windows): ".dll"
+    elif defined(macosx): ".dylib"
+    else: ".so"
+  for staleSuffix in [".so", ".dll", ".dylib"]:
+    if staleSuffix != suffix:
+      for stale in ["_fs", "_os", "_socket", "_tls"]:
+        let stalePath = "nout" / stale & staleSuffix
+        if fileExists(stalePath):
+          when defined(windows):
+            exec "del /q \"" & stalePath & "\""
+          else:
+            exec "rm -f " & stalePath
+  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmFs --passC:-Isrc/ABI --nimcache:nimcache/native_fs --out:nout/_fs" & suffix & " src/native/fs.nim"
+  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmOs --passC:-Isrc/ABI --nimcache:nimcache/native_os --out:nout/_os" & suffix & " src/native/os_api.nim"
+  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmSocket --passC:-Isrc/ABI --nimcache:nimcache/native_socket --out:nout/_socket" & suffix & " src/native/socket.nim"
+  exec "nim c --app:lib --noMain:on --nimMainPrefix:thmTls --passC:-Isrc/ABI --nimcache:nimcache/native_tls --out:nout/_tls" & suffix & " src/native/tls.nim"
 
 
 # Dependencies

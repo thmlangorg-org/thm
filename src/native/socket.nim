@@ -69,41 +69,65 @@ when defined(posix):
         PyMSG_NOSIGNAL = posix.MSG_NOSIGNAL
         PyMSG_DONTWAIT = 0x40  # MSG_DONTWAIT on Linux
 else:
+    when defined(windows):
+        import std/winlean
     const
         PyAF_UNSPEC = 0
         PyAF_UNIX = 1
         PyAF_INET = 2
-        PyAF_INET6 = 10
+        PyAF_INET6 = when defined(windows): 23 else: 10
         PySOCK_STREAM = 1
         PySOCK_DGRAM = 2
         PySOCK_RAW = 3
         PyIPPROTO_IP = 0
         PyIPPROTO_TCP = 6
         PyIPPROTO_UDP = 17
-        PySOL_SOCKET = 0xffff and 0
-        PySO_DEBUG = 1
-        PySO_REUSEADDR = 2
-        PySO_TYPE = 3
-        PySO_ERROR = 4
-        PySO_DONTROUTE = 5
-        PySO_BROADCAST = 6
-        PySO_SNDBUF = 7
-        PySO_RCVBUF = 8
-        PySO_KEEPALIVE = 9
-        PySO_OOBINLINE = 10
-        PySO_LINGER = 13
-        PySO_REUSEPORT = 15
-        PySO_RCVTIMEO = 20
-        PySO_SNDTIMEO = 21
-        PySO_ACCEPTCONN = 30
-        PyTCP_NODELAY = 1
-        PyIPV6_V6ONLY = 26
         PySHUT_RD = 0
         PySHUT_WR = 1
         PySHUT_RDWR = 2
         PyMSG_PEEK = 2
         PyMSG_NOSIGNAL = 0
         PyMSG_DONTWAIT = 0
+    when defined(windows):
+        const
+            PySOL_SOCKET = SOL_SOCKET
+            PySO_DEBUG = SO_DEBUG
+            PySO_REUSEADDR = SO_REUSEADDR
+            PySO_TYPE = 0x1008
+            PySO_ERROR = SO_ERROR
+            PySO_DONTROUTE = SO_DONTROUTE
+            PySO_BROADCAST = SO_BROADCAST
+            PySO_SNDBUF = 0x1001
+            PySO_RCVBUF = 0x1002
+            PySO_KEEPALIVE = SO_KEEPALIVE
+            PySO_OOBINLINE = SO_OOBINLINE
+            PySO_LINGER = SO_LINGER
+            PySO_REUSEPORT = SO_REUSEPORT
+            PySO_RCVTIMEO = 0x1006
+            PySO_SNDTIMEO = 0x1005
+            PySO_ACCEPTCONN = SO_ACCEPTCONN
+            PyTCP_NODELAY = TCP_NODELAY
+            PyIPV6_V6ONLY = 27
+    else:
+        const
+            PySOL_SOCKET = 1
+            PySO_DEBUG = 1
+            PySO_REUSEADDR = 2
+            PySO_TYPE = 3
+            PySO_ERROR = 4
+            PySO_DONTROUTE = 5
+            PySO_BROADCAST = 6
+            PySO_SNDBUF = 7
+            PySO_RCVBUF = 8
+            PySO_KEEPALIVE = 9
+            PySO_OOBINLINE = 10
+            PySO_LINGER = 13
+            PySO_REUSEPORT = 15
+            PySO_RCVTIMEO = 20
+            PySO_SNDTIMEO = 21
+            PySO_ACCEPTCONN = 30
+            PyTCP_NODELAY = 1
+            PyIPV6_V6ONLY = 26
 
 
 type

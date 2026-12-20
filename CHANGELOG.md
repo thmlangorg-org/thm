@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added explicit opt-in compatibility mode for legacy ABI 1 native modules.
+- Made native module build suffixes platform-specific and cleaned stale formats.
+- Added Windows Winsock constants and paired Windows OpenSSL DLL discovery.
+
 - Fixed local and global variable resolution, keyword-only argument binding,
   default/return annotation enforcement, and left-shift overflow handling.
 - Fixed Unicode `lower`/`upper`, dictionary copy original-key preservation,
