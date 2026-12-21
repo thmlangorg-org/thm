@@ -69,8 +69,6 @@ when defined(posix):
         PyMSG_NOSIGNAL = posix.MSG_NOSIGNAL
         PyMSG_DONTWAIT = 0x40  # MSG_DONTWAIT on Linux
 else:
-    when defined(windows):
-        import std/winlean
     const
         PyAF_UNSPEC = 0
         PyAF_UNIX = 1
@@ -90,23 +88,23 @@ else:
         PyMSG_DONTWAIT = 0
     when defined(windows):
         const
-            PySOL_SOCKET = SOL_SOCKET
-            PySO_DEBUG = SO_DEBUG
-            PySO_REUSEADDR = SO_REUSEADDR
+            PySOL_SOCKET = 0xffff
+            PySO_DEBUG = 0x0001
+            PySO_REUSEADDR = 0x0004
             PySO_TYPE = 0x1008
-            PySO_ERROR = SO_ERROR
-            PySO_DONTROUTE = SO_DONTROUTE
-            PySO_BROADCAST = SO_BROADCAST
+            PySO_ERROR = 0x1007
+            PySO_DONTROUTE = 0x0010
+            PySO_BROADCAST = 0x0020
             PySO_SNDBUF = 0x1001
             PySO_RCVBUF = 0x1002
-            PySO_KEEPALIVE = SO_KEEPALIVE
-            PySO_OOBINLINE = SO_OOBINLINE
-            PySO_LINGER = SO_LINGER
-            PySO_REUSEPORT = SO_REUSEPORT
+            PySO_KEEPALIVE = 0x0008
+            PySO_OOBINLINE = 0x0100
+            PySO_LINGER = 0x0080
+            PySO_REUSEPORT = 0x0004
             PySO_RCVTIMEO = 0x1006
             PySO_SNDTIMEO = 0x1005
-            PySO_ACCEPTCONN = SO_ACCEPTCONN
-            PyTCP_NODELAY = TCP_NODELAY
+            PySO_ACCEPTCONN = 0x0002
+            PyTCP_NODELAY = 0x0001
             PyIPV6_V6ONLY = 27
     else:
         const
@@ -354,20 +352,25 @@ proc doBind(m: ptr ThmModule, id: int, state: SocketState,
             address: string, hasPort: bool, portValue: int): ptr ThmValue =
     try:
         if state.family == net.AF_UNIX:
-            if hasPort:
-                thmError(m, "TypeError", "Unix bind expects a socket path")
+            when defined(posix):
+                if hasPort:
+                    thmError(m, "TypeError", "Unix bind expects a socket path")
+                    return nil
+                if address.len == 0 or not isAllowedUnixPath(address):
+                    thmError(m, "ValueError",
+                        "Unix socket path must be under the working or temporary directory")
+                    return nil
+                let path = absolutePath(address)
+                state.socket.bindUnix(path)
+                var updated = state
+                updated.unixPath = path
+                updated.ownsUnixPath = true
+                socketRegistry[id] = updated
+                boundUnixPaths.incl(path)
+            else:
+                thmError(m, "OSError",
+                    "Unix-domain sockets are not supported on this platform")
                 return nil
-            if address.len == 0 or not isAllowedUnixPath(address):
-                thmError(m, "ValueError",
-                    "Unix socket path must be under the working or temporary directory")
-                return nil
-            let path = absolutePath(address)
-            state.socket.bindUnix(path)
-            var updated = state
-            updated.unixPath = path
-            updated.ownsUnixPath = true
-            socketRegistry[id] = updated
-            boundUnixPaths.incl(path)
         else:
             if not hasPort:
                 thmError(m, "TypeError", "TCP bind expects an address and port")
@@ -444,18 +447,23 @@ proc doConnect(m: ptr ThmModule, id: int, state: SocketState,
                address: string, hasPort: bool, portValue: int): ptr ThmValue =
     try:
         if state.family == net.AF_UNIX:
-            if hasPort:
-                thmError(m, "TypeError", "Unix connect expects a socket path")
-                return nil
-            let path = absolutePath(address)
-            if path notin boundUnixPaths:
+            when defined(posix):
+                if hasPort:
+                    thmError(m, "TypeError", "Unix connect expects a socket path")
+                    return nil
+                let path = absolutePath(address)
+                if path notin boundUnixPaths:
+                    thmError(m, "OSError",
+                        "Unix sockets may connect only to paths bound by this module")
+                    return nil
+                state.socket.connectUnix(path)
+                var updated = state
+                updated.peerPath = path
+                socketRegistry[id] = updated
+            else:
                 thmError(m, "OSError",
-                    "Unix sockets may connect only to paths bound by this module")
+                    "Unix-domain sockets are not supported on this platform")
                 return nil
-            state.socket.connectUnix(path)
-            var updated = state
-            updated.peerPath = path
-            socketRegistry[id] = updated
         else:
             if not hasPort:
                 thmError(m, "TypeError", "TCP connect expects an address and port")
