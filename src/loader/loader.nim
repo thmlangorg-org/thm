@@ -286,7 +286,9 @@ proc defaultModuleSearchPaths*(): seq[ModuleSearchPath] =
     ## Search roots are grouped by purpose. Standard library roots take
     ## precedence over installed site packages and caller-provided paths.
     let homeThm = getHomeDir() / ".thm"
-    for path in [getAppDir() / "stdlib", getAppDir() / "lib"]:
+    let appDir = getAppDir()
+    for path in [appDir / "stdlib", appDir / "lib",
+                 parentDir(appDir) / "nout"]:
         result.add(ModuleSearchPath(kind: mpkStdlib, path: absolutePath(path)))
     for path in [homeThm / "site-packages", homeThm / "lib"]:
         result.add(ModuleSearchPath(kind: mpkSitePkg, path: absolutePath(path)))

@@ -82,8 +82,11 @@ left + right
         check standardPaths.len >= 4
         check standardPaths[0].kind == moduleLoader.mpkStdlib
         check standardPaths[1].kind == moduleLoader.mpkStdlib
-        check standardPaths[2].kind == moduleLoader.mpkSitePkg
+        check standardPaths[2].kind == moduleLoader.mpkStdlib
+        check standardPaths[2].path ==
+            absolutePath(parentDir(getAppDir()) / "nout")
         check standardPaths[3].kind == moduleLoader.mpkSitePkg
+        check standardPaths[4].kind == moduleLoader.mpkSitePkg
 
         let userPath = freshRoot("categorized_user_path")
         writeFile(userPath / "custom.thm", "answer = 42\n")
