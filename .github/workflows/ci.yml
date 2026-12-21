@@ -1,65 +1,171 @@
+
 name: CI
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
+  # Cross-platform build and native module compilation
   nim:
+    name: Build (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os:
+          - ubuntu-latest
+          - windows-latest
+          - macos-latest
+
     runs-on: ${{ matrix.os }}
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Nim
+        uses: jiro4989/setup-nim-action@v2
         with:
           nim-version: '2.0.16'
-      - run: nimble test -y
-      - run: nimble release -y
+
+      - name: Test THM
+        run: nimble test -y
+
+      - name: Build release
+        run: nimble release -y
+
       - name: Build native modules
         run: nimble native -y
+
+      - name: Verify native modules
+        shell: bash
+        run: |
+          case "${{ runner.os }}" in
+            Windows) suffix=".dll" ;;
+            macOS)   suffix=".dylib" ;;
+            Linux)   suffix=".so" ;;
+            *) echo "Unsupported OS"; exit 1 ;;
+          esac
+
+          for module in _fs _os _socket _tls; do
+            file="nout/${module}${suffix}"
+
+            if [ ! -s "$file" ]; then
+              echo "Missing or empty native module: $file"
+              exit 1
+            fi
+
+            echo "Verified: $file"
+          done
+
       - name: Upload native modules
         uses: actions/upload-artifact@v4
         with:
           name: native-modules-${{ runner.os }}
           path: nout/*
           if-no-files-found: error
+          retention-days: 14
 
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: thm-binaries-${{ runner.os }}
+          path: build/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # Full release and runtime smoke tests
   release-smoke:
+    name: Release smoke tests
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Nim
+        uses: jiro4989/setup-nim-action@v2
         with:
           nim-version: '2.0.16'
-      - run: nimble release -y
-      - name: Run examples
+
+      - name: Run complete test suite
+        run: nimble test -y
+
+      - name: Build release
+        run: nimble release -y
+
+      - name: Build native modules
+        run: nimble native -y
+
+      - name: Verify native modules
+        shell: bash
+        run: |
+          for module in _fs _os _socket _tls; do
+            file="nout/${module}.so"
+
+            if [ ! -s "$file" ]; then
+              echo "Missing native module: $file"
+              exit 1
+            fi
+          done
+
+      - name: Run THM examples
         shell: bash
         run: |
           ./build/thm examples/hello.thm
           ./build/thm examples/production_demo.thm
           ./build/thm examples/exception_handling.thm
-          bash tests/cli_smoke.sh ./build/thm
+
+      - name: CLI smoke tests
+        run: bash tests/cli_smoke.sh ./build/thm
+
+      - name: Runtime error handling test
+        shell: bash
+        run: |
           if ./build/thm examples/runtime_error.thm; then
-            echo 'runtime_error.thm unexpectedly succeeded' >&2
+            echo "runtime_error.thm unexpectedly succeeded" >&2
             exit 1
           fi
-          python3 tests/lsp_protocol.py ./build/thmlsp
-      - name: Package extension
+
+      - name: LSP protocol tests
+        run: python3 tests/lsp_protocol.py ./build/thmlsp
+
+      - name: LSP feature tests
+        run: python3 tests/lsp_features.py ./build/thmlsp
+
+      - name: Check release versions
+        run: node scripts/check-version.js
+
+      # VS Code extension
+      - name: Setup Node.js
+        if: ${{ hashFiles('vscode-thm/package.json') != '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: vscode-thm/package-lock.json
+
+      - name: Test VS Code extension
         if: ${{ hashFiles('vscode-thm/package.json') != '' }}
         working-directory: vscode-thm
         run: |
           npm ci
           npm test
           npm run package
+
       - name: Verify extension package
         if: ${{ hashFiles('vscode-thm/package.json') != '' }}
         shell: bash
         run: |
-          extension_file=$(node -p "const p=require('./vscode-thm/package.json'); p.name+'-'+p.version+'.vsix'")
-          test -f "vscode-thm/${extension_file}"
+          extension_file=$(node -p \
+            "const p=require('./vscode-thm/package.json'); p.name+'-'+p.version+'.vsix'")
+
+          test -s "vscode-thm/${extension_file}"
+
       - name: Upload extension package
         if: ${{ hashFiles('vscode-thm/package.json') != '' }}
         uses: actions/upload-artifact@v4
@@ -67,5 +173,4 @@ jobs:
           name: thm-language-support-vsix
           path: vscode-thm/*.vsix
           if-no-files-found: error
-      - name: Check release versions
-        run: node scripts/check-version.js
+          retention-days: 14
