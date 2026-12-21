@@ -36,7 +36,18 @@ task test, "Run all test suites":
     let thmExecutable = "./src/thm"
     let lspExecutable = "./src/thmlsp"
     let pythonCommand = "python3"
-  exec "bash tests/cli_smoke.sh " & thmExecutable
+  let bashCommand =
+    when defined(windows):
+      let gitExecutable = findExe("git")
+      if gitExecutable.len == 0:
+        raise newException(OSError, "Git for Windows is required to run CLI smoke tests")
+      let gitBash = parentDir(parentDir(gitExecutable)) / "bin" / "bash.exe"
+      if not fileExists(gitBash):
+        raise newException(OSError, "Git Bash was not found at " & gitBash)
+      quoteShell(gitBash)
+    else:
+      "bash"
+  exec bashCommand & " tests/cli_smoke.sh " & thmExecutable
   exec pythonCommand & " tests/lsp_protocol.py " & lspExecutable
   exec pythonCommand & " tests/lsp_features.py " & lspExecutable
   exec "node tests/extension_lifecycle.test.js"

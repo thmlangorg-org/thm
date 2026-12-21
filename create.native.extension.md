@@ -445,14 +445,16 @@ thm --allow-native -I /path/to/native/modules demo.thm
 ```
 
 Native modules under the configured standard-library roots (`stdlib/` and
-`lib/` next to the executable) and site-package roots (`~/.thm/site-packages`
-and the legacy `~/.thm/lib`) load without the flag. Modules beside a script or
-in user-provided `-I` directories require `--allow-native`; native code
-executes in the interpreter process, so only load trusted extensions.
+`lib/` next to the executable, and `nout/` beside the executable's directory)
+and site-package roots (`~/.thm/site-packages` and the legacy `~/.thm/lib`)
+load without the flag. Modules beside a script or in user-provided `-I`
+directories require `--allow-native`; native code executes in the interpreter
+process, so only load trusted extensions.
 
 The loader checks the importing script's directory first, then standard
-libraries in `stdlib/` and `lib/` next to the executable, site packages in
-`~/.thm/site-packages` and the legacy `~/.thm/lib`, and user paths from `-I`.
+libraries in `stdlib/` and `lib/` next to the executable and `nout/` beside
+the executable's directory, site packages in `~/.thm/site-packages` and the
+legacy `~/.thm/lib`, and user paths from `-I`.
 For `import greet`, the
 platform suffixes `.so`, `.dylib`, `.dll` are searched, with the platform's
 suffix first. If `greet.thm` exists in the same directory, it is resolved

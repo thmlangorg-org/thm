@@ -16,9 +16,9 @@
 
 import std/dynlib
 import std/net
+import std/nativesockets as nativeSockets
 import std/os
 import std/osproc
-import std/posix
 import std/strutils
 import std/tables
 
@@ -2195,16 +2195,14 @@ proc socketSetBlocking(m: ptr ThmModule, args: ptr ThmArgs): ptr ThmValue {.cdec
     let flag = boolArg(m, args, 1, "flag")
     if not flag.valid: return nil
     let state = socketRegistry[parsed.id]
-    var flags = fcntl(state.fd, F_GETFL, 0)
-    if flags < 0:
-        thmError(m, "OSError", "could not read descriptor flags")
-        return nil
-    if flag.value:
-        flags = flags and not O_NONBLOCK
+    when defined(windows):
+        let fd = nativeSockets.SocketHandle(int(state.fd))
     else:
-        flags = flags or O_NONBLOCK
-    if fcntl(state.fd, F_SETFL, flags) != 0:
-        thmError(m, "OSError", "could not set descriptor flags")
+        let fd = nativeSockets.SocketHandle(state.fd)
+    try:
+        nativeSockets.setBlocking(fd, flag.value)
+    except OSError as e:
+        thmError(m, "OSError", cstring(e.msg))
         return nil
     thmNone(m)
 
